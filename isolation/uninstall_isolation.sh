@@ -23,6 +23,8 @@ files=(
     /etc/sudoers.d/92-tenant-provision /etc/sudoers.d/93-tenant-run
     /usr/local/sbin/tenant-provision /usr/local/sbin/tenant-run
     /usr/local/sbin/tenant-firewall /usr/local/sbin/tenant-backup
+    /usr/local/sbin/tenant-role /usr/local/sbin/tenant-erase
+    /etc/sudoers.d/95-tenant-role /etc/sudoers.d/96-tenant-erase
     /usr/local/sbin/m1-migrate-tenant
     /etc/systemd/system/ai-tenants-firewall.service
     /etc/systemd/system/ai-tenants-backup.service

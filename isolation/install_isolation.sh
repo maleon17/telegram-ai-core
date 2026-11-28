@@ -186,11 +186,11 @@ if [[ -z $destdir && $check -eq 0 && $dry_run -eq 0 ]]; then
 fi
 
 if (( ! check && ! dry_run )); then
-    for directory in "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target "$tenants_root")" "$(target /var/backups/ai-tenants/daily)"; do
+    for directory in "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target "$tenants_root")" "$(target /var/backups/ai-tenants/daily)" "$(target /var/backups/ai-tenants/deleted)"; do
         [[ ! -L $directory ]] || die "unsafe symlink: $directory"
     done
-    mkdir -p "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target "$tenants_root")" "$(target /var/backups/ai-tenants/daily)"
-    chmod 0700 "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target /var/backups/ai-tenants/daily)"
+    mkdir -p "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target "$tenants_root")" "$(target /var/backups/ai-tenants/daily)" "$(target /var/backups/ai-tenants/deleted)"
+    chmod 0700 "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target /var/backups/ai-tenants/daily)" "$(target /var/backups/ai-tenants/deleted)"
     chmod 0711 "$(target "$tenants_root")"
 fi
 config_file
@@ -217,12 +217,13 @@ if [[ -z $destdir && $check -eq 0 && $dry_run -eq 0 && $image_size != none ]]; t
     chmod 0711 "$tenants_root"
 fi
 
-for helper in tenant-provision tenant-run tenant-firewall tenant-backup tenant-role m1-migrate-tenant; do
+for helper in tenant-provision tenant-run tenant-firewall tenant-backup tenant-role tenant-erase m1-migrate-tenant; do
     write_file "$SOURCE_DIR/bin/$helper" "/usr/local/sbin/$helper" 0755
 done
 write_file "$SOURCE_DIR/sudoers/92-tenant-provision.in" /etc/sudoers.d/92-tenant-provision 0440
 write_file "$SOURCE_DIR/sudoers/93-tenant-run.in" /etc/sudoers.d/93-tenant-run 0440
 write_file "$SOURCE_DIR/sudoers/95-tenant-role.in" /etc/sudoers.d/95-tenant-role 0440
+write_file "$SOURCE_DIR/sudoers/96-tenant-erase.in" /etc/sudoers.d/96-tenant-erase 0440
 for unit in ai-tenants-firewall.service ai-tenants-backup.service ai-tenants-backup.timer; do
     write_file "$SOURCE_DIR/systemd/$unit" "/etc/systemd/system/$unit" 0644
 done

@@ -1,0 +1,308 @@
+#!/usr/bin/python3
+"""Archive and empty a locked, non-administrator tenant's homes."""
+import fcntl
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import shutil
+import stat
+import subprocess
+import sys
+import syslog
+import tarfile
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def load_helper(filename, module_name):
+    loader = importlib.machinery.SourceFileLoader(module_name, os.path.join(HERE, filename))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+P = load_helper("tenant-provision", "tenant_provision_erase")
+B = load_helper("tenant-backup", "tenant_backup_erase")
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+SAFE_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
+MAX_DEPTH = 256
+BACKUP_DEST = os.environ.get("TENANT_BACKUP_DEST", "/var/backups/ai-tenants/daily")
+
+
+def die(message):
+    syslog.syslog(syslog.LOG_ERR, "refused: " + message)
+    print("tenant-erase: " + message, file=sys.stderr)
+    raise SystemExit(2)
+
+
+def locked(user):
+    result = subprocess.run(["/usr/bin/getent", "shadow", user], capture_output=True, text=True, env=SAFE_ENV)
+    if result.returncode != 0:
+        raise RuntimeError(f"could not read shadow entry for {user}")
+    fields = result.stdout.strip().split(":")
+    try:
+        return (len(fields) == 9 and fields[0] == user and fields[1].startswith("!")
+                and bool(fields[7]) and int(fields[7]) <= int(time.time() // 86400))
+    except ValueError:
+        return False
+
+
+def open_homes(conf, tid):
+    root_fd = P.open_dir_nofollow(conf["TENANTS_ROOT"])
+    homes = []
+    users = []
+    try:
+        root_dev = os.fstat(root_fd).st_dev
+        for kind in ("main", "delegate"):
+            user, home = P.names(conf, tid, kind)
+            try:
+                pw = pwd.getpwnam(user)
+            except KeyError:
+                if kind == "main":
+                    die(f"user {user} does not exist")
+                pw = None
+            if pw is not None:
+                if pw.pw_dir != home or not conf["_lo"] <= pw.pw_uid <= conf["_hi"]:
+                    die(f"user {user} has an unexpected home or uid")
+                users.append(user)
+            name = os.path.basename(home)
+            try:
+                st = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if kind == "main":
+                    die(f"home {home} does not exist")
+                continue
+            if pw is None or not stat.S_ISDIR(st.st_mode) or st.st_uid != pw.pw_uid or st.st_dev != root_dev:
+                die(f"home {home} is not a real, correctly owned directory on TENANTS_ROOT")
+            fd = os.open(name, DIR_FLAGS, dir_fd=root_fd)
+            opened = os.fstat(fd)
+            if opened.st_ino != st.st_ino or opened.st_dev != root_dev or opened.st_uid != pw.pw_uid:
+                os.close(fd)
+                die(f"home {home} changed while checking")
+            homes.append((kind, fd))
+        if not locked(users[0]):
+            die(f"user {users[0]} is not locked and expired")
+        return homes, users
+    except BaseException:
+        for _kind, fd in homes:
+            os.close(fd)
+        raise
+    finally:
+        os.close(root_fd)
+
+
+def entries(fd):
+    with os.scandir(fd) as scan:
+        return sorted(entry.name for entry in scan)
+
+
+def inspect_tree(fd, dev, depth=0):
+    if depth > MAX_DEPTH:
+        raise RuntimeError("home tree is too deep")
+    count = size = 0
+    for name in entries(fd):
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if st.st_dev != dev:
+            raise RuntimeError("home tree crosses a filesystem boundary")
+        count += 1
+        if stat.S_ISDIR(st.st_mode):
+            child = os.open(name, DIR_FLAGS, dir_fd=fd)
+            try:
+                sub_count, sub_size = inspect_tree(child, dev, depth + 1)
+                count += sub_count
+                if name not in B.SKIP_NAMES:
+                    size += sub_size
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(st.st_mode) and name not in B.SKIP_NAMES:
+            size += st.st_size
+        elif not (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)
+                  or stat.S_ISFIFO(st.st_mode) or stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode)):
+            raise RuntimeError(f"unsupported entry in home: {name}")
+    return count, size
+
+
+def add_tree(archive, fd, prefix, dev, depth=0):
+    if depth > MAX_DEPTH:
+        raise RuntimeError("home tree is too deep")
+    for name in entries(fd):
+        if name in B.SKIP_NAMES:
+            continue
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if st.st_dev != dev:
+            raise RuntimeError("home tree crosses a filesystem boundary")
+        info = tarfile.TarInfo(prefix + "/" + name)
+        info.mode, info.uid, info.gid, info.mtime = stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid, st.st_mtime
+        if stat.S_ISDIR(st.st_mode):
+            info.type = tarfile.DIRTYPE
+            archive.addfile(info)
+            child = os.open(name, DIR_FLAGS, dir_fd=fd)
+            try:
+                add_tree(archive, child, info.name, dev, depth + 1)
+            finally:
+                os.close(child)
+        elif stat.S_ISLNK(st.st_mode):
+            info.type, info.linkname = tarfile.SYMTYPE, os.readlink(name, dir_fd=fd)
+            archive.addfile(info)
+        elif stat.S_ISREG(st.st_mode):
+            file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=fd)
+            try:
+                current = os.fstat(file_fd)
+                if not stat.S_ISREG(current.st_mode) or (current.st_dev, current.st_ino) != (st.st_dev, st.st_ino):
+                    raise RuntimeError("home entry changed while archiving")
+                info.size = current.st_size
+                with os.fdopen(file_fd, "rb", closefd=False) as source:
+                    archive.addfile(info, source)
+            finally:
+                os.close(file_fd)
+        else:
+            info.type = (tarfile.FIFOTYPE if stat.S_ISFIFO(st.st_mode) else
+                         tarfile.CHRTYPE if stat.S_ISCHR(st.st_mode) else tarfile.BLKTYPE)
+            info.devmajor, info.devminor = os.major(st.st_rdev), os.minor(st.st_rdev)
+            archive.addfile(info)
+
+
+def archive_homes(tid, homes, size, nonempty):
+    deleted = os.path.join(os.path.dirname(BACKUP_DEST), "deleted")
+    os.makedirs(deleted, mode=0o700, exist_ok=True)
+    deleted_stat = os.lstat(deleted)
+    if not stat.S_ISDIR(deleted_stat.st_mode) or deleted_stat.st_uid != os.geteuid():
+        raise RuntimeError("deleted archive directory is unsafe")
+    os.chmod(deleted, 0o700)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    final = os.path.join(deleted, f"{tid}-{stamp}.tar.gz")
+    temporary = final + f".{os.getpid()}.part"
+    if shutil.disk_usage(deleted).free < size + B.MIN_FREE_BYTES:
+        raise RuntimeError("insufficient free space for final archive")
+    try:
+        file_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(file_fd, "wb") as output:
+            with tarfile.open(fileobj=output, mode="w:gz") as archive:
+                for kind, fd in homes:
+                    info = tarfile.TarInfo(kind)
+                    info.type = tarfile.DIRTYPE
+                    info.mode = stat.S_IMODE(os.fstat(fd).st_mode)
+                    info.uid, info.gid = os.fstat(fd).st_uid, os.fstat(fd).st_gid
+                    archive.addfile(info)
+                    add_tree(archive, fd, kind, os.fstat(fd).st_dev)
+            output.flush()
+            os.fsync(output.fileno())
+        with tarfile.open(temporary, "r:gz") as check:
+            members = check.getmembers()
+            if nonempty and not members:
+                raise RuntimeError("final archive has no home entries")
+        os.replace(temporary, final)
+        return final, os.stat(final).st_size
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def empty_tree(fd, dev, depth=0):
+    if depth > MAX_DEPTH:
+        raise RuntimeError("home tree is too deep")
+    count = 0
+    for name in entries(fd):
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if st.st_dev != dev:
+            raise RuntimeError("home tree crosses a filesystem boundary")
+        if stat.S_ISDIR(st.st_mode):
+            child = os.open(name, DIR_FLAGS, dir_fd=fd)
+            try:
+                count += empty_tree(child, dev, depth + 1)
+            finally:
+                os.close(child)
+            os.rmdir(name, dir_fd=fd)
+        else:
+            os.unlink(name, dir_fd=fd)
+        count += 1
+    return count
+
+
+def remove_snapshots(tid):
+    try:
+        daily_fd = os.open(BACKUP_DEST, DIR_FLAGS)
+    except FileNotFoundError:
+        return 0
+    try:
+        try:
+            snapshot_fd = os.open(tid, DIR_FLAGS, dir_fd=daily_fd)
+        except FileNotFoundError:
+            return 0
+        try:
+            if os.fstat(snapshot_fd).st_dev != os.fstat(daily_fd).st_dev:
+                raise RuntimeError("daily snapshots cross a filesystem boundary")
+            count = empty_tree(snapshot_fd, os.fstat(snapshot_fd).st_dev)
+        finally:
+            os.close(snapshot_fd)
+        os.rmdir(tid, dir_fd=daily_fd)
+        return count
+    finally:
+        os.close(daily_fd)
+
+
+def erase(conf, tid):
+    if tid in conf["_admins"]:
+        die("administrator role must be revoked first")
+    homes, users = open_homes(conf, tid)
+    try:
+        count = size = 0
+        for _kind, fd in homes:
+            found, bytes_needed = inspect_tree(fd, os.fstat(fd).st_dev)
+            count += found
+            size += bytes_needed
+        if count == 0:
+            remove_snapshots(tid)
+            return {"id": tid, "already_empty": True}
+        for user in users:
+            result = subprocess.run(["/usr/bin/pkill", "-KILL", "-u", user], capture_output=True, text=True, env=SAFE_ENV)
+            if result.returncode not in (0, 1):
+                raise RuntimeError(f"could not stop processes for {user}: {result.stderr.strip()[:200]}")
+        # A stopped tenant cannot keep changing its tree; size and device checks now describe the archive input.
+        count = size = 0
+        for _kind, fd in homes:
+            found, bytes_needed = inspect_tree(fd, os.fstat(fd).st_dev)
+            count += found
+            size += bytes_needed
+        if count == 0:
+            remove_snapshots(tid)
+            return {"id": tid, "already_empty": True}
+        path, archive_bytes = archive_homes(tid, homes, size, count)
+        removed = sum(empty_tree(fd, os.fstat(fd).st_dev) for _kind, fd in homes)
+        snapshots = remove_snapshots(tid)
+        syslog.syslog(syslog.LOG_AUTH | syslog.LOG_NOTICE,
+                      f"erased tenant {tid} requested by {os.environ.get('SUDO_USER') or 'root'}; archive={path}")
+        return {"id": tid, "archive": path, "archive_bytes": archive_bytes,
+                "removed_entries": removed, "removed_snapshots": snapshots}
+    finally:
+        for _kind, fd in homes:
+            os.close(fd)
+
+
+def main(argv):
+    syslog.openlog("tenant-erase", 0, syslog.LOG_AUTH)
+    os.umask(0o077)
+    if os.geteuid() != 0:
+        die("must run as root")
+    if len(argv) != 2 or not P.ID_RE.fullmatch(argv[1]):
+        die("usage: tenant-erase <id> (5 to 15 digits)")
+    try:
+        conf = P.load_conf()
+        P.validate_conf(conf)
+        os.makedirs(conf["REGISTRY_DIR"], mode=0o700, exist_ok=True)
+        with open(os.path.join(conf["REGISTRY_DIR"], ".erase.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            conf = P.load_conf()
+            P.validate_conf(conf)
+            result = erase(conf, argv[1])
+    except (OSError, RuntimeError, tarfile.TarError, KeyError) as exc:
+        die(str(exc))
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main(sys.argv)

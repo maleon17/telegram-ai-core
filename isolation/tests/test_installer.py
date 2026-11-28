@@ -9,6 +9,7 @@ import pwd
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest import mock
@@ -60,14 +61,17 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("DISK_QUOTA_KB=4194304", conf.read_text())
         self.assertNotIn("@BRIDGE_USER@", conf.read_text())
         self.assertIn("loop,prjquota,nodev,nosuid", (self.stage / "etc/fstab").read_text())
-        for name in ("tenant-provision", "tenant-run", "tenant-firewall", "tenant-backup", "m1-migrate-tenant"):
+        self.assertEqual(stat.S_IMODE((self.stage / "var/backups/ai-tenants/deleted").stat().st_mode) & 0o777, 0o700)
+        for name in ("tenant-provision", "tenant-run", "tenant-firewall", "tenant-backup", "tenant-erase", "m1-migrate-tenant"):
             path = self.stage / "usr/local/sbin" / name
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755)
             self.assertTrue(path.read_bytes().startswith(b"#!/usr/bin/python3\n"))
-        for name in ("92-tenant-provision", "93-tenant-run"):
+        for name in ("92-tenant-provision", "93-tenant-run", "96-tenant-erase"):
             path = self.stage / "etc/sudoers.d" / name
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o440)
             self.assertIn(pwd.getpwuid(os.getuid()).pw_name, path.read_text())
+        self.assertIn("/usr/local/sbin/tenant-erase [0-9]*",
+                      (self.stage / "etc/sudoers.d/96-tenant-erase").read_text())
         for name in ("account-limits", "list-sessions", "session-title"):
             self.assertEqual(stat.S_IMODE((self.stage / "opt/telegram-ai/tools" / name).stat().st_mode), 0o755)
         self.assertTrue((self.stage / "opt/telegram-ai/mcp/delegate_to_claude_exchange_mcp.py").exists())
@@ -110,6 +114,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((tenant / "keep.txt").read_text(), "keep")
         self.assertTrue(conf.exists())
         self.assertFalse((self.stage / "usr/local/sbin/tenant-run").exists())
+        self.assertFalse((self.stage / "usr/local/sbin/tenant-erase").exists())
+        self.assertFalse((self.stage / "etc/sudoers.d/96-tenant-erase").exists())
 
     def test_custom_limits_hidepid_and_dry_run(self):
         options = ("--tenants-root", "/srv/custom-tenants", "--disk-quota-gb", "2",
@@ -162,7 +168,7 @@ class InstallerTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("visudo"), "visudo unavailable; sudoers syntax check skipped")
     def test_visudo(self):
         self.assertEqual(self.run_installer().returncode, 0)
-        for name in ("92-tenant-provision", "93-tenant-run"):
+        for name in ("92-tenant-provision", "93-tenant-run", "96-tenant-erase"):
             path = self.stage / "etc/sudoers.d" / name
             result = subprocess.run(["visudo", "-cf", str(path)], text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -566,6 +572,185 @@ class BackupGuardTests(unittest.TestCase):
             path = self.helper.snapshot("123456", "20260101-000000")
         self.assertTrue(os.path.isfile(path))
         self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+
+    def test_deleted_archive_retention(self):
+        deleted = Path(self.helper.DEST).parent / "deleted"
+        deleted.mkdir()
+        old = deleted / "123456-old.tar.gz"
+        fresh = deleted / "123456-fresh.tar.gz"
+        unrelated = deleted / "notes.txt"
+        link = deleted / "link.tar.gz"
+        for path in (old, fresh, unrelated):
+            path.write_text("x")
+        link.symlink_to(old)
+        now = 2_000_000_000
+        os.utime(old, (now - 31 * 86400, now - 31 * 86400))
+        os.utime(fresh, (now, now))
+        os.utime(unrelated, (now - 31 * 86400, now - 31 * 86400))
+        self.helper.prune_deleted(now)
+        self.assertFalse(old.exists())
+        self.assertTrue(fresh.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertTrue(link.is_symlink())
+
+
+class TenantEraseTests(unittest.TestCase):
+    def setUp(self):
+        self.helper = load_helper("tenant-erase")
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(self.temp.cleanup)
+        base = Path(self.temp.name)
+        self.root = base / "tenants"
+        self.home = self.root / "123456"
+        self.delegate = self.root / "123456-delegate"
+        self.home.mkdir(parents=True)
+        self.delegate.mkdir()
+        (self.home / "data.txt").write_text("main")
+        (self.delegate / "delegate.txt").write_text("delegate")
+        (self.home / ".exchange").mkdir()
+        (self.home / ".exchange" / "queue.txt").write_text("omit")
+        (self.home / ".cache").mkdir()
+        (self.home / ".cache" / "cache.txt").write_text("omit")
+        (self.home / "work").mkdir()
+        (self.home / "work" / ".nobackup").write_text("")
+        (self.home / "work" / "save.txt").write_text("include")
+        self.outside = base / "outside.txt"
+        self.outside.write_text("outside")
+        (self.home / "outside-link").symlink_to(self.outside)
+        self.daily = base / "backups" / "daily" / "123456"
+        self.daily.mkdir(parents=True)
+        (self.daily / "old.tar.gz").write_text("old")
+        self.helper.BACKUP_DEST = str(self.daily.parent)
+        self.conf = {"TENANTS_ROOT": str(self.root), "USER_PREFIX": "t", "_lo": 1, "_hi": 60000,
+                     "_admins": frozenset(), "REGISTRY_DIR": str(base / "registry")}
+        uid = os.getuid()
+        self.pw = {"t123456": mock.Mock(pw_dir=str(self.home), pw_uid=uid),
+                   "t123456d": mock.Mock(pw_dir=str(self.delegate), pw_uid=uid)}
+        self.commands = []
+        self.shadow_line = "t123456:!locked:0:0:99999:7::1:"
+        patches = [
+            mock.patch.object(self.helper.pwd, "getpwnam", side_effect=lambda user: self.pw[user]),
+            mock.patch.object(self.helper.subprocess, "run", side_effect=self.run_command),
+            mock.patch.object(self.helper.syslog, "syslog"),
+            mock.patch.object(self.helper.shutil, "disk_usage", return_value=mock.Mock(free=10**15)),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def run_command(self, cmd, **_kwargs):
+        if cmd[:2] == ["/usr/bin/getent", "shadow"]:
+            return mock.Mock(returncode=0, stderr="", stdout=self.shadow_line)
+        self.commands.append(cmd)
+        return mock.Mock(returncode=1, stderr="", stdout="")
+
+    def test_rejects_static_and_dynamic_admins_without_changes(self):
+        for admins in (frozenset({"123456"}), frozenset({"999999", "123456"})):
+            self.conf["_admins"] = admins
+            with self.assertRaises(SystemExit) as error:
+                self.helper.erase(self.conf, "123456")
+            self.assertEqual(error.exception.code, 2)
+            self.assertTrue((self.home / "data.txt").exists())
+            self.assertEqual(self.commands, [])
+
+    def test_rejects_unlocked_user(self):
+        self.shadow_line = "t123456:plain:0:0:99999:7:::"
+        with self.assertRaises(SystemExit) as error:
+            self.helper.erase(self.conf, "123456")
+        self.assertEqual(error.exception.code, 2)
+        self.assertTrue((self.home / "data.txt").exists())
+        self.assertEqual(self.commands, [])
+
+    def test_rejects_bad_id_and_symlink_home(self):
+        with mock.patch.object(self.helper.os, "geteuid", return_value=0):
+            for bad in ("12", "12345x", "../123456", "123456", "123456 7"):
+                argv = ["tenant-erase", bad] if bad != "123456" else ["tenant-erase", bad, "extra"]
+                with self.assertRaises(SystemExit) as error:
+                    self.helper.main(argv)
+                self.assertEqual(error.exception.code, 2)
+        (self.home / "data.txt").unlink()
+        self.home.rmdir() if not any(self.home.iterdir()) else shutil.rmtree(self.home)
+        self.home.symlink_to(self.outside)
+        with self.assertRaises(SystemExit):
+            self.helper.erase(self.conf, "123456")
+        self.assertEqual(self.outside.read_text(), "outside")
+
+    def test_space_or_archive_failure_preserves_everything(self):
+        with mock.patch.object(self.helper.shutil, "disk_usage", return_value=mock.Mock(free=0)):
+            with self.assertRaises(RuntimeError):
+                self.helper.erase(self.conf, "123456")
+        self.assertTrue((self.home / "data.txt").exists())
+        with mock.patch.object(self.helper.tarfile, "open", side_effect=OSError("archive failed")):
+            with self.assertRaises(OSError):
+                self.helper.erase(self.conf, "123456")
+        self.assertTrue((self.home / "data.txt").exists())
+        self.assertTrue(self.daily.exists())
+
+    def test_failed_archive_verification_preserves_everything(self):
+        real_open = tarfile.open
+        calls = 0
+
+        def fail_verify(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise tarfile.ReadError("corrupt")
+            return real_open(*args, **kwargs)
+
+        with mock.patch.object(self.helper.tarfile, "open", side_effect=fail_verify):
+            with self.assertRaises(tarfile.ReadError):
+                self.helper.erase(self.conf, "123456")
+        self.assertTrue((self.home / "data.txt").exists())
+        self.assertTrue(self.daily.exists())
+        self.assertEqual(list((self.daily.parent.parent / "deleted").glob("*")), [])
+
+    def test_success_then_already_empty(self):
+        mode = stat.S_IMODE(self.home.stat().st_mode)
+        result = self.helper.erase(self.conf, "123456")
+        self.assertEqual(result["id"], "123456")
+        self.assertGreater(result["archive_bytes"], 0)
+        self.assertGreater(result["removed_entries"], 0)
+        self.assertEqual(result["removed_snapshots"], 1)
+        self.assertEqual([p.name for p in self.home.iterdir()], [])
+        self.assertEqual([p.name for p in self.delegate.iterdir()], [])
+        self.assertEqual((self.home.stat().st_uid, stat.S_IMODE(self.home.stat().st_mode)), (os.getuid(), mode))
+        self.assertFalse(self.daily.exists())
+        self.assertEqual(self.outside.read_text(), "outside")
+        with tarfile.open(result["archive"]) as archive:
+            names = archive.getnames()
+            self.assertIn("main/data.txt", names)
+            self.assertIn("delegate/delegate.txt", names)
+            self.assertIn("main/work/save.txt", names)
+            self.assertIn("main/outside-link", names)
+            self.assertNotIn("main/.exchange/queue.txt", names)
+            self.assertNotIn("main/.cache/cache.txt", names)
+        self.assertEqual(stat.S_IMODE(Path(result["archive"]).stat().st_mode), 0o600)
+        self.assertEqual(self.helper.erase(self.conf, "123456"), {"id": "123456", "already_empty": True})
+        self.assertEqual(len(list(Path(result["archive"]).parent.glob("*.tar.gz"))), 1)
+
+    def test_empty_home_drops_daily_snapshots_without_archive(self):
+        shutil.rmtree(self.home)
+        shutil.rmtree(self.delegate)
+        self.home.mkdir()
+        self.delegate.mkdir()
+        self.assertEqual(self.helper.erase(self.conf, "123456"), {"id": "123456", "already_empty": True})
+        self.assertFalse(self.daily.exists())
+        self.assertFalse((self.daily.parent.parent / "deleted").exists())
+
+    def test_foreign_filesystem_is_refused(self):
+        original = os.stat
+
+        def foreign(name, *args, **kwargs):
+            result = original(name, *args, **kwargs)
+            if name == "data.txt" and kwargs.get("dir_fd") is not None:
+                return mock.Mock(st_dev=result.st_dev + 1, st_mode=result.st_mode, st_size=result.st_size)
+            return result
+
+        with mock.patch.object(self.helper.os, "stat", side_effect=foreign):
+            with self.assertRaises(RuntimeError):
+                self.helper.erase(self.conf, "123456")
+        self.assertTrue((self.home / "data.txt").exists())
+        self.assertEqual(self.commands, [])
 
 
 if __name__ == "__main__":

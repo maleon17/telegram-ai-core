@@ -94,3 +94,7 @@ sudo ./isolation/uninstall_isolation.sh --yes
 ```
 
 Uninstall leaves tenant users, homes, the loop image, mount and fstab entries, quotas, configuration and backups untouched. Remove those manually only after verifying copies. The daily backup timer writes seven compressed local snapshots per tenant under `/var/backups/ai-tenants/daily/`, excluding caches and `.exchange/`. Send copies to external storage yourself if disk loss must be covered.
+
+## Erasing a removed tenant
+
+After the bridge removes a person and runs `tenant-provision lock <id>`, the root-only `tenant-erase <id>` helper can finish removal. It refuses an administrator ID until the role is revoked, an active or missing main account, and a missing, linked, incorrectly owned, or misplaced home. It stops the tenant processes, writes and verifies one final archive of the main and optional delegate homes at `/var/backups/ai-tenants/deleted/<id>-<UTC timestamp>.tar.gz`, then empties the homes and removes that ID's daily snapshots. The homes, Unix users, ACLs and quotas remain for `tenant-provision ensure <id>`. Final archives are retained for 30 days by the daily backup job. To restore, extract the archive with `tar -xzf <archive>` into a safe working directory, put the desired files back in the corresponding homes, then run `tenant-provision ensure <id>`.

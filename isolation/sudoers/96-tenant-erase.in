@@ -1,0 +1,2 @@
+# Erase a locked former tenant after its administrator role has been revoked.
+@BRIDGE_USER@ ALL=(root) NOPASSWD: /usr/local/sbin/tenant-erase [0-9]*

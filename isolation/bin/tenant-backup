@@ -9,6 +9,7 @@ loss of the disk: copy DEST off the machine if that matters.
 import os
 import re
 import shutil
+import stat
 import sys
 import tarfile
 import time
@@ -16,6 +17,7 @@ import time
 ROOT = os.environ.get("TENANTS_ROOT", "/srv/ai-tenants")
 DEST = os.environ.get("TENANT_BACKUP_DEST", "/var/backups/ai-tenants/daily")
 KEEP = 7
+DELETED_KEEP_DAYS = 30
 # Never let backups fill the disk that holds them: a tenant is skipped unless free space stays above this
 # floor after the (uncompressed) size of its data.
 MIN_FREE_BYTES = int(float(os.environ.get("TENANT_BACKUP_MIN_FREE_GB", "8")) * 1024 ** 3)
@@ -86,6 +88,25 @@ def snapshot(tid, stamp):
     return final
 
 
+def prune_deleted(now=None):
+    """Remove only expired final tenant archives, leaving other backup files alone."""
+    deleted = os.path.join(os.path.dirname(DEST), "deleted")
+    try:
+        directory = os.lstat(deleted)
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid():
+        raise RuntimeError("deleted archive directory is unsafe")
+    cutoff = (time.time() if now is None else now) - DELETED_KEEP_DAYS * 86400
+    for name in os.listdir(deleted):
+        if not name.endswith(".tar.gz"):
+            continue
+        path = os.path.join(deleted, name)
+        st = os.lstat(path)
+        if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+            os.unlink(path)
+
+
 def main():
     if os.geteuid() != 0:
         sys.exit("tenant-backup: must run as root")
@@ -93,6 +114,7 @@ def main():
         sys.exit(f"tenant-backup: {ROOT} is not mounted")
     os.makedirs(DEST, mode=0o700, exist_ok=True)
     os.chmod(DEST, 0o700)
+    prune_deleted()
     stamp = time.strftime("%Y%m%d-%H%M%S")
     failures = 0
     for tid in sorted(os.listdir(ROOT)):
