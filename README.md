@@ -67,7 +67,7 @@ Two small maps live in the configuration directory (`~/.config/telegram-ai/`), m
 - `relay-tokens.json` — `sha256(token)` → `instance_id`; the token itself is never stored
 - `relay-owners.json` — `instance_id` → Telegram owner ID
 
-No `sudo` is involved in managing them, and the running relay notices an edit by itself: adding an instance does not restart it or drop requests in flight.
+In the default single-user installation, no `sudo` is involved in managing them. The running relay notices an edit by itself: adding an instance does not restart it or drop requests in flight. In the optional service-user layout, only the service account or an administrator can edit its private config directory.
 
 ```bash
 ./register_instance.sh mybot 123456789                      # prints the new token once
@@ -84,6 +84,8 @@ The relay also serves `delegate_to_bridge` itself: a userbot request may hand a 
 The authenticated userbot reports who sent a request. The relay cannot prove the original Telegram sender itself, so the userbot is an explicit trust boundary; owner authorisation is nevertheless derived server-side from the token's instance, and a client cannot simply claim to be the owner. Requests, tool calls, results, personas, resets, cancellations and downloadable artifacts are all scoped by instance.
 
 Runtime state (queues, uploads, request manifests) lives in `~/.local/state/telegram-ai` (`JARVIS_STATE_DIR`), mode `0700` — never `/tmp`, because it carries chat text and media. The relay and every worker on a host must share that directory.
+
+An optional tenant deployment sets `JARVIS_RELAY_ROOT`. In that mode the relay uses `<root>/<instance>/` for each instance's file queues and keeps its own manifests and artifacts under `<root>/_state/`. The root is `root:telegram-relay` mode `0751` (searchable by known name, not listable); each instance and queue leaf is `tenant:telegram-relay` mode `2770`, while `_state` and `_config` are `0700` for the relay account. The token and owner maps remain in `TELEGRAM_AI_CONFIG_DIR`. Queue reads accept only regular files up to 8 MiB. The example service runs a root-owned copy under `/opt/telegram-ai/relay`, since its service user cannot read an admin tenant's workspace. The isolation installer can stage or update this copy with `--relay-source DIR` and creates its own venv on a live install. The legacy paths and per-directory overrides remain in effect when `JARVIS_RELAY_ROOT` is unset. See [the isolation guide](isolation/README.md#relay-instance-queues) before switching a running relay.
 
 ## Installing the relay by hand
 

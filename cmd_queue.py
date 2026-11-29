@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import secrets
 import socketserver
+import stat
 import sys
 import tempfile
 import threading
@@ -28,13 +29,15 @@ import registry  # noqa: E402  (sibling module of this file)
 # See that file for the full rationale/caveats; short version: this is a
 # casual "don't read as a plain chat_id->session_id map at a glance"
 # measure, not a defense against someone with root on this box.
-def _claude_sessions_dir():
+def _claude_sessions_dir(instance_id=None):
     """Where the ClaudeAsk worker keeps its per-instance session maps.
 
-    It has to be the worker's own directory -- otherwise .new clears a file
-    nobody reads. $JARVIS_ASK_DIR wins; otherwise the worker's registry
-    entry ("sessions_dir", written by ClaudeAsk's setup.sh).
+    In the legacy layout, $JARVIS_ASK_DIR wins, then the worker's registry
+    entry. The instance layout shares the instance's ask_result leaf with
+    its watcher so /reset can update that same encrypted map.
     """
+    if os.environ.get("JARVIS_RELAY_ROOT"):
+        return _queue_dir(instance_id, "ask_result")
     override = os.environ.get("JARVIS_ASK_DIR")
     if override:
         return override
@@ -43,19 +46,21 @@ def _claude_sessions_dir():
 
 
 def _session_key_file(instance_id):
-    return os.path.join(_claude_sessions_dir(), f".session_key_{instance_id}")
+    return os.path.join(_claude_sessions_dir(instance_id), f".session_key_{instance_id}")
 
 
 def _get_session_key(instance_id):
     path = _session_key_file(instance_id)
-    with open(path, "rb") as f:
-        return f.read().strip()
+    if RELAY_ROOT:
+        return _read_instance_file(path).strip()
+    with open(path, "rb") as handle:
+        return handle.read().strip()
 
 
 def _sessions_enc_file(instance_id):
     # No special case for any instance name -- mirrors claude_watcher.py's
     # _sessions_file after the 2026-08-04 naming-symmetry fix.
-    return os.path.join(_claude_sessions_dir(), f"ask_sessions_{instance_id}.enc")
+    return os.path.join(_claude_sessions_dir(instance_id), f"ask_sessions_{instance_id}.enc")
 
 
 def _state_base_dir():
@@ -92,14 +97,18 @@ def _state_dir(env_name, leaf):
 # processes multiple .ask calls concurrently (one thread per chat), so a
 # single shared queue/result file would let concurrent requests clobber
 # each other's state.
-ASK_QUEUE_DIR = _state_dir("JARVIS_ASK_QUEUE_DIR", "ask_queue")
-ASK_RESULT_DIR = _state_dir("JARVIS_ASK_RESULT_DIR", "ask_result")
+RELAY_ROOT = os.environ.get("JARVIS_RELAY_ROOT")
+if RELAY_ROOT:
+    RELAY_ROOT = os.path.abspath(os.path.expanduser(RELAY_ROOT))
+
+ASK_QUEUE_DIR = None if RELAY_ROOT else _state_dir("JARVIS_ASK_QUEUE_DIR", "ask_queue")
+ASK_RESULT_DIR = None if RELAY_ROOT else _state_dir("JARVIS_ASK_RESULT_DIR", "ask_result")
 # CodexAsk uses a separate queue so Claude and Codex workers can never race
 # to claim each other's requests. The HTTP server remains shared because it
 # is transport infrastructure, not a model backend.
-XASK_QUEUE_DIR = _state_dir("JARVIS_XASK_QUEUE_DIR", "xask_queue")
-XASK_RESULT_DIR = _state_dir("JARVIS_XASK_RESULT_DIR", "xask_result")
-XASK_RESET_DIR = _state_dir("JARVIS_XASK_RESET_DIR", "xask_reset")
+XASK_QUEUE_DIR = None if RELAY_ROOT else _state_dir("JARVIS_XASK_QUEUE_DIR", "xask_queue")
+XASK_RESULT_DIR = None if RELAY_ROOT else _state_dir("JARVIS_XASK_RESULT_DIR", "xask_result")
+XASK_RESET_DIR = None if RELAY_ROOT else _state_dir("JARVIS_XASK_RESET_DIR", "xask_reset")
 
 # Real tool-call relay (2026-08-11), opposite direction from /ask: a local
 # MCP server (mcp_group_tools.py, spawned by `claude -p --mcp-config=...`
@@ -109,14 +118,15 @@ XASK_RESET_DIR = _state_dir("JARVIS_XASK_RESET_DIR", "xask_reset")
 # action, and posts the result to /tool_call_result. Per-request_id files,
 # same reasoning as ASK_QUEUE_DIR/ASK_RESULT_DIR -- concurrent tool calls
 # (e.g. two different chats both mid-.ask) must not clobber each other.
-TOOL_QUEUE_DIR = _state_dir("JARVIS_TOOL_QUEUE_DIR", "tool_queue")
-TOOL_RESULT_DIR = _state_dir("JARVIS_TOOL_RESULT_DIR", "tool_result")
+TOOL_QUEUE_DIR = None if RELAY_ROOT else _state_dir("JARVIS_TOOL_QUEUE_DIR", "tool_queue")
+TOOL_RESULT_DIR = None if RELAY_ROOT else _state_dir("JARVIS_TOOL_RESULT_DIR", "tool_result")
 _TOOL_QUEUE_LOCK = threading.Lock()
 TOOL_CLAIM_LEASE_S = float(os.environ.get("JARVIS_TOOL_CLAIM_LEASE_S", "45"))
 TOOL_TIMEOUT_S = float(os.environ.get("JARVIS_TOOL_TIMEOUT_S", "30"))
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _SAFE_INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_QUEUE_FILE_BYTES = 8 * 1024 * 1024
 
 # Authentication is intentionally loaded only by the relay entry point.  The
 # module is also imported by isolated tests, which provide these maps directly.
@@ -131,8 +141,98 @@ RELAY_OWNER_IDS = {}
 # personas or another client's tool calls. Same {sha256(token): instance_id}
 # layout, in relay-bridge-tokens.json; the file is optional.
 RELAY_BRIDGE_TOKENS = {}
-RELAY_STATE_DIR = _state_dir("JARVIS_RELAY_STATE_DIR", "relay_state")
-ARTIFACT_DIR = _state_dir("JARVIS_RELAY_ARTIFACT_DIR", "artifacts")
+RELAY_STATE_DIR = os.path.join(RELAY_ROOT, "_state", "relay_state") if RELAY_ROOT else _state_dir("JARVIS_RELAY_STATE_DIR", "relay_state")
+ARTIFACT_DIR = os.path.join(RELAY_ROOT, "_state", "artifacts") if RELAY_ROOT else _state_dir("JARVIS_RELAY_ARTIFACT_DIR", "artifacts")
+
+_QUEUE_LEGACY_NAMES = {
+    "ask_queue": "ASK_QUEUE_DIR", "ask_result": "ASK_RESULT_DIR",
+    "xask_queue": "XASK_QUEUE_DIR", "xask_result": "XASK_RESULT_DIR",
+    "xask_reset": "XASK_RESET_DIR", "tool_queue": "TOOL_QUEUE_DIR",
+    "tool_result": "TOOL_RESULT_DIR", "tool_context": None,
+}
+_QUEUE_FDS = {}
+_QUEUE_FDS_LOCK = threading.Lock()
+
+
+RETIRED_QUEUE_FD_GRACE_S = 120
+_RETIRED_QUEUE_FDS = []
+
+
+def _retire_queue_fd(fd):
+    """Close a replaced directory fd only after a grace period (caller holds _QUEUE_FDS_LOCK).
+
+    Callers hold a "/proc/self/fd/<n>" path, not the fd itself. Closing at once would let the kernel hand the
+    same number to another open file and a thread still using the old path could then reach another
+    instance's directory.
+    """
+    now = time.monotonic()
+    _RETIRED_QUEUE_FDS.append((fd, now))
+    while _RETIRED_QUEUE_FDS and now - _RETIRED_QUEUE_FDS[0][1] > RETIRED_QUEUE_FD_GRACE_S:
+        os.close(_RETIRED_QUEUE_FDS.pop(0)[0])
+
+
+def _queue_dir(instance_id, leaf):
+    """Return a stable Linux directory-fd path; never follow tenant links."""
+    if leaf not in _QUEUE_LEGACY_NAMES or (RELAY_ROOT and not _safe_instance_id(instance_id)):
+        raise ValueError("invalid queue instance or leaf")
+    if not RELAY_ROOT:
+        if _QUEUE_LEGACY_NAMES[leaf] is None:
+            raise ValueError("tool context is managed by the watcher")
+        return globals()[_QUEUE_LEGACY_NAMES[leaf]]
+    key = (instance_id, leaf)
+    with _QUEUE_FDS_LOCK:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            root_fd = os.open(RELAY_ROOT, flags)
+            try:
+                instance_fd = os.open(instance_id, flags, dir_fd=root_fd)
+                try:
+                    leaf_fd = os.open(leaf, flags, dir_fd=instance_fd)
+                finally:
+                    os.close(instance_fd)
+            finally:
+                os.close(root_fd)
+        except OSError:
+            old_fd = _QUEUE_FDS.pop(key, None)
+            if old_fd is not None:
+                _retire_queue_fd(old_fd)
+            raise
+        old_fd = _QUEUE_FDS.get(key)
+        if old_fd is not None:
+            try:
+                old = os.fstat(old_fd)
+                current = os.fstat(leaf_fd)
+            except OSError:
+                os.close(leaf_fd)
+                _retire_queue_fd(old_fd)
+                del _QUEUE_FDS[key]
+                raise
+            if old.st_nlink > 0 and (old.st_dev, old.st_ino) == (current.st_dev, current.st_ino):
+                os.close(leaf_fd)
+                return f"/proc/self/fd/{old_fd}"
+            _retire_queue_fd(old_fd)
+        _QUEUE_FDS[key] = leaf_fd
+        return f"/proc/self/fd/{_QUEUE_FDS[key]}"
+
+
+def _read_instance_file(path):
+    """Bound reads from tenant-owned leaves; special files must never block."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_QUEUE_FILE_BYTES:
+            raise ValueError("invalid instance file")
+        data = handle.read(MAX_QUEUE_FILE_BYTES + 1)
+        if len(data) > MAX_QUEUE_FILE_BYTES:
+            raise ValueError("instance file too large")
+        return data
+
+
+def _read_queue_json(path):
+    if RELAY_ROOT:
+        return json.loads(_read_instance_file(path))
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
 
 
 def _relay_config_dir():
@@ -255,6 +355,8 @@ def _atomic_json(path, data):
     os.makedirs(directory, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".tmp-", dir=directory)
     try:
+        if RELAY_ROOT and directory.startswith("/proc/self/fd/"):
+            os.fchmod(fd, 0o660)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle)
             handle.flush()
@@ -274,6 +376,8 @@ def _atomic_json(path, data):
 
 
 def _manifest_path(kind, request_id):
+    if kind not in ("ask", "xask", "tool") or not _safe_request_id(request_id):
+        raise ValueError("invalid request record")
     return os.path.join(RELAY_STATE_DIR, "requests", kind, request_id + ".json")
 
 
@@ -291,6 +395,8 @@ def _record_request(kind, request_id, instance_id, requester_id=None):
 
 
 def _request_record(kind, request_id):
+    if kind not in ("ask", "xask", "tool") or not _safe_request_id(request_id):
+        return None
     try:
         with open(_manifest_path(kind, request_id), encoding="utf-8") as handle:
             data = json.load(handle)
@@ -302,7 +408,7 @@ def _request_record(kind, request_id):
 CANCEL_MARKER_TTL_S = 600
 
 
-def _cancel_request(kind, request_id):
+def _cancel_request(kind, request_id, instance_id=None):
     """Stop one request on behalf of the instance that owns it.
 
     Returns its state: "finished" (a result already exists -- nothing to
@@ -310,13 +416,12 @@ def _cancel_request(kind, request_id):
     "cancelling" (a worker has claimed it; the "<id>.cancel" marker tells that
     worker to stop and publish the cancelled result itself).
     """
-    queue_dir = XASK_QUEUE_DIR if kind == "xask" else ASK_QUEUE_DIR
-    result_dir = XASK_RESULT_DIR if kind == "xask" else ASK_RESULT_DIR
+    queue_dir = _queue_dir(instance_id, "xask_queue" if kind == "xask" else "ask_queue")
+    result_dir = _queue_dir(instance_id, "xask_result" if kind == "xask" else "ask_result")
     result_path = os.path.join(result_dir, request_id + ".json")
     try:
-        with open(result_path, encoding="utf-8") as handle:
-            if json.load(handle).get("done"):
-                return "finished"
+        if _read_queue_json(result_path).get("done"):
+            return "finished"
     except (OSError, ValueError, AttributeError):
         pass
     queued = os.path.join(queue_dir, request_id + ".json")
@@ -375,7 +480,8 @@ def _safe_request_id(value):
 
 
 def _safe_instance_id(value):
-    return isinstance(value, str) and bool(_SAFE_INSTANCE_RE.fullmatch(value))
+    return (isinstance(value, str) and bool(_SAFE_INSTANCE_RE.fullmatch(value))
+            and (not RELAY_ROOT or value != "_state"))
 
 
 # Editable persona files, shared with the watchers' load_persona(). Each
@@ -640,8 +746,7 @@ def _run_persona_translation(job_id, queue_dir, result_dir, persona_dir, instanc
         while time.time() < deadline:
             if os.path.exists(result_path):
                 try:
-                    with open(result_path, encoding="utf-8") as fh:
-                        data = json.load(fh)
+                    data = _read_queue_json(result_path)
                 except (OSError, ValueError):
                     data = None
                 if data and data.get("done"):
@@ -718,7 +823,7 @@ def _persona_set_language(path, instance_id, language, markers):
         _PERSONA_JOBS[job_id] = {"instance_id": f"{path}:{instance_id}", "language": language, "response": None}
     threading.Thread(
         target=_run_persona_translation, daemon=True,
-        args=(job_id, XASK_QUEUE_DIR if codex else ASK_QUEUE_DIR, XASK_RESULT_DIR if codex else ASK_RESULT_DIR,
+        args=(job_id, _queue_dir(instance_id, "xask_queue" if codex else "ask_queue"), _queue_dir(instance_id, "xask_result" if codex else "ask_result"),
               persona_dir, instance_id, source_text, source, language, markers),
     ).start()
     return {"status": "translating", "job": job_id}
@@ -741,18 +846,18 @@ def _pop_pending_tool_call(instance_id: str, now=None):
     ThreadingHTTPServer, two overlapping /tool_call_pending polls (unlikely
     at this scale, but not impossible) must not both grab the same file."""
     with _TOOL_QUEUE_LOCK:
+        queue_dir = _queue_dir(instance_id, "tool_queue")
         try:
-            names = sorted(os.listdir(TOOL_QUEUE_DIR))
+            names = sorted(os.listdir(queue_dir))
         except FileNotFoundError:
             return None
         now = time.time() if now is None else now
         for name in names:
             if not (name.endswith(".json") or name.endswith(".claimed")):
                 continue
-            path = os.path.join(TOOL_QUEUE_DIR, name)
+            path = os.path.join(queue_dir, name)
             try:
-                with open(path) as f:
-                    data = json.load(f)
+                data = _read_queue_json(path)
             except Exception:
                 continue
             if data.get("instance_id") != instance_id:
@@ -765,7 +870,7 @@ def _pop_pending_tool_call(instance_id: str, now=None):
                 continue
             if name.endswith(".claimed") and float(data.get("lease_until", 0)) > now:
                 continue
-            claimed = os.path.join(TOOL_QUEUE_DIR, request_id + ".claimed")
+            claimed = os.path.join(queue_dir, request_id + ".claimed")
             data["lease_until"] = now + TOOL_CLAIM_LEASE_S
             data["claimed_at"] = now
             _atomic_json(claimed, data)
@@ -779,14 +884,16 @@ def _pop_pending_tool_call(instance_id: str, now=None):
         return None
 
 
-def _ack_tool_result(request_id, result):
+def _ack_tool_result(request_id, result, instance_id=None):
     """Persist a result exactly once, then retire any outstanding claim."""
-    result_path = os.path.join(TOOL_RESULT_DIR, f"{request_id}.json")
+    result_dir = _queue_dir(instance_id, "tool_result")
+    queue_dir = _queue_dir(instance_id, "tool_queue")
+    result_path = os.path.join(result_dir, f"{request_id}.json")
     if not os.path.exists(result_path):
         _atomic_json(result_path, {"done": True, "request_id": request_id, "result": result})
     for suffix in (".claimed", ".json"):
         try:
-            os.unlink(os.path.join(TOOL_QUEUE_DIR, request_id + suffix))
+            os.unlink(os.path.join(queue_dir, request_id + suffix))
         except FileNotFoundError:
             pass
 
@@ -941,7 +1048,7 @@ def _delegate_to_bridge(owner_id, args):
     return still_running
 
 
-def _start_delegation(request_id, owner_id, args):
+def _start_delegation(request_id, owner_id, args, instance_id=None):
     """Run a delegation in the background and publish its outcome as the
     tool call's result (the MCP client polls for it like any other)."""
     def run():
@@ -949,7 +1056,7 @@ def _start_delegation(request_id, owner_id, args):
             result = _delegate_to_bridge(owner_id, args)
         except Exception as exc:  # the caller must always get an answer
             result = f"Не выполнено: ошибка при передаче задачи: {exc}"
-        _ack_tool_result(request_id, result)
+        _ack_tool_result(request_id, result, instance_id)
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -998,20 +1105,19 @@ def classify_semantic(text: str, condition: str, instance_id: str, timeout: floa
         "Условие: " + condition + "\n\nСообщение: " + text[:2000]
     )
     try:
-        _atomic_json(os.path.join(ASK_QUEUE_DIR, f"{req_id}.json"), {
+        _atomic_json(os.path.join(_queue_dir(instance_id, "ask_queue"), f"{req_id}.json"), {
                 "question": prompt, "chat_id": "classify", "request_id": req_id,
                 "instance_id": instance_id, "mode": "classify", "ts": time.time(), "done": False,
             })
     except Exception:
         return CLASSIFY_UNAVAILABLE
 
-    result_path = os.path.join(ASK_RESULT_DIR, f"{req_id}.json")
+    result_path = os.path.join(_queue_dir(instance_id, "ask_result"), f"{req_id}.json")
     deadline = time.time() + timeout
     while time.time() < deadline:
         if os.path.exists(result_path):
             try:
-                with open(result_path) as f:
-                    data = json.load(f)
+                data = _read_queue_json(result_path)
             except Exception:
                 data = None
             if data and data.get("done"):
@@ -1055,20 +1161,19 @@ def classify_semantic_codex(text: str, condition: str, instance_id: str, timeout
         "Условие: " + condition + "\n\nСообщение: " + text[:2000]
     )
     try:
-        _atomic_json(os.path.join(XASK_QUEUE_DIR, f"{req_id}.json"), {
+        _atomic_json(os.path.join(_queue_dir(instance_id, "xask_queue"), f"{req_id}.json"), {
                 "question": prompt, "chat_id": "classify", "instance_id": instance_id,
                 "request_id": req_id, "mode": "classify", "ts": time.time(), "done": False,
             })
     except Exception:
         return CLASSIFY_UNAVAILABLE
 
-    result_path = os.path.join(XASK_RESULT_DIR, f"{req_id}.json")
+    result_path = os.path.join(_queue_dir(instance_id, "xask_result"), f"{req_id}.json")
     deadline = time.time() + timeout
     while time.time() < deadline:
         if os.path.exists(result_path):
             try:
-                with open(result_path) as f:
-                    data = json.load(f)
+                data = _read_queue_json(result_path)
             except Exception:
                 data = None
             if data and data.get("done"):
@@ -1207,7 +1312,7 @@ class Queue(BaseHTTPRequestHandler):
             ask_data["owner_authorized"] = _request_record(
                 request_kind, req_id
             )["owner_authorized"]
-            queue_dir = XASK_QUEUE_DIR if self.path == "/xask" else ASK_QUEUE_DIR
+            queue_dir = _queue_dir(instance_id, "xask_queue" if self.path == "/xask" else "ask_queue")
             _atomic_json(os.path.join(queue_dir, f"{req_id}.json"), ask_data)
             self._json({"status": "queued"})
 
@@ -1220,7 +1325,7 @@ class Queue(BaseHTTPRequestHandler):
             kind = "xask" if self.path == "/xcancel" else "ask"
             if not self._owns_request(kind, req_id, instance_id):
                 return
-            self._json({"status": "ok", "state": _cancel_request(kind, req_id)})
+            self._json({"status": "ok", "state": _cancel_request(kind, req_id, instance_id)})
 
         elif self.path == "/tool_call":
             if not self._body_instance_is_current(body, instance_id):
@@ -1275,22 +1380,22 @@ class Queue(BaseHTTPRequestHandler):
             _record_request("tool", req_id, instance_id, parent.get("requester_id"))
             refusal = _trigger_send_file_refusal(instance_id, call_data)
             if refusal:
-                _ack_tool_result(req_id, refusal)
+                _ack_tool_result(req_id, refusal, instance_id)
                 self._json({"status": "queued"})
                 return
             if call_data["tool"] == "delegate_to_bridge":
                 # Served by the relay itself; it never reaches the userbot.
                 refusal = _delegation_refusal(call_data)
                 if refusal:
-                    _ack_tool_result(req_id, refusal)
+                    _ack_tool_result(req_id, refusal, instance_id)
                 else:
                     _start_delegation(
                         req_id, RELAY_OWNER_IDS.get(instance_id, ""),
-                        call_data["args"] if isinstance(call_data["args"], dict) else {},
+                        call_data["args"] if isinstance(call_data["args"], dict) else {}, instance_id,
                     )
                 self._json({"status": "queued"})
                 return
-            _atomic_json(os.path.join(TOOL_QUEUE_DIR, f"{req_id}.json"), call_data)
+            _atomic_json(os.path.join(_queue_dir(instance_id, "tool_queue"), f"{req_id}.json"), call_data)
             self._json({"status": "queued"})
 
         elif self.path == "/tool_call_result":
@@ -1300,7 +1405,7 @@ class Queue(BaseHTTPRequestHandler):
                 return
             if not self._owns_request("tool", req_id, instance_id):
                 return
-            _ack_tool_result(req_id, body.get("result", ""))
+            _ack_tool_result(req_id, body.get("result", ""), instance_id)
             self._json({"status": "ok"})
 
         elif self.path == "/classify":
@@ -1323,7 +1428,7 @@ class Queue(BaseHTTPRequestHandler):
                 self._json({"status": "error", "message": "Некорректные chat_id или instance_id"})
                 return
             reset_id = f"reset_{uuid.uuid4().hex}"
-            _atomic_json(os.path.join(XASK_RESET_DIR, reset_id + ".json"), {"chat_id": str(chat_id), "instance_id": instance_id})
+            _atomic_json(os.path.join(_queue_dir(instance_id, "xask_reset"), reset_id + ".json"), {"chat_id": str(chat_id), "instance_id": instance_id})
             self._json({"status": "ok", "message": f"Codex-сессия чата {chat_id} будет сброшена", "code": "relay_xsession_reset", "values": {"chat": str(chat_id)}})
 
         elif self.path in ("/persona", "/xpersona"):
@@ -1411,16 +1516,30 @@ class Queue(BaseHTTPRequestHandler):
                 if os.path.exists(sessions_file):
                     try:
                         key = _get_session_key(instance_id)
-                        with open(sessions_file, "rb") as f:
-                            token = base64.urlsafe_b64encode(f.read())
+                        if RELAY_ROOT:
+                            token = base64.urlsafe_b64encode(_read_instance_file(sessions_file))
+                        else:
+                            with open(sessions_file, "rb") as f:
+                                token = base64.urlsafe_b64encode(f.read())
                         sessions = json.loads(Fernet(key).decrypt(token))
                     except Exception:
                         sessions = {}
                     if sessions.pop(str(chat_id), None) is not None:
                         raw = base64.urlsafe_b64decode(Fernet(key).encrypt(json.dumps(sessions).encode()))
-                        with open(sessions_file, "wb") as f:
-                            f.write(raw)
-                        os.chmod(sessions_file, 0o600)
+                        if RELAY_ROOT:
+                            fd, temporary = tempfile.mkstemp(dir=os.path.dirname(sessions_file))
+                            try:
+                                os.fchmod(fd, 0o660)
+                                with os.fdopen(fd, "wb") as f:
+                                    f.write(raw)
+                                os.replace(temporary, sessions_file)
+                            finally:
+                                if os.path.exists(temporary):
+                                    os.unlink(temporary)
+                        else:
+                            with open(sessions_file, "wb") as f:
+                                f.write(raw)
+                            os.chmod(sessions_file, 0o600)
                         cleared = True
                 msg = f"Сессия чата {chat_id} сброшена" if cleared else "Сессия уже пуста"
                 self._json({
@@ -1534,15 +1653,14 @@ class Queue(BaseHTTPRequestHandler):
             # calls each poll their own result file, not a shared one.
             qs = urllib.parse.urlparse(self.path).query
             req_id = urllib.parse.parse_qs(qs).get("request_id", [""])[0]
-            result_dir = XASK_RESULT_DIR if self.path.startswith("/xask") else ASK_RESULT_DIR
+            result_dir = _queue_dir(instance_id, "xask_result" if self.path.startswith("/xask") else "ask_result")
             kind = "xask" if self.path.startswith("/xask") else "ask"
             if not self._owns_request(kind, req_id, instance_id):
                 return
             result_path = os.path.join(result_dir, f"{req_id}.json") if _safe_request_id(req_id) else None
             if result_path and os.path.exists(result_path):
                 try:
-                    with open(result_path) as f:
-                        data = json.load(f)
+                    data = _read_queue_json(result_path)
                     self._json(data)
                     return
                 except Exception:
@@ -1569,11 +1687,10 @@ class Queue(BaseHTTPRequestHandler):
             req_id = urllib.parse.parse_qs(qs).get("request_id", [""])[0]
             if not self._owns_request("tool", req_id, instance_id):
                 return
-            result_path = os.path.join(TOOL_RESULT_DIR, f"{req_id}.json") if _safe_request_id(req_id) else None
+            result_path = os.path.join(_queue_dir(instance_id, "tool_result"), f"{req_id}.json") if _safe_request_id(req_id) else None
             if result_path and os.path.exists(result_path):
                 try:
-                    with open(result_path) as f:
-                        data = json.load(f)
+                    data = _read_queue_json(result_path)
                     self._json(data)
                     return
                 except Exception:

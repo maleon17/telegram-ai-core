@@ -1,0 +1,184 @@
+#!/usr/bin/python3
+"""Provision an instance's fixed file queues. Run only through narrow sudoers."""
+import grp
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+
+ROOT = "/var/lib/telegram-ai/relay"
+CONF = "/etc/telegram-ai/tenants.conf"
+LEAVES = ("ask_queue", "ask_result", "tool_queue", "tool_result",
+          "tool_context", "xask_queue", "xask_result", "xask_reset")
+INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+TENANT_RE = re.compile(r"^[0-9]{5,15}$")
+PREFIX_RE = re.compile(r"^[a-z][a-z0-9_-]{0,7}$")
+FORBIDDEN_GROUPS = {"root", "sudo", "adm", "docker", "lxd", "shadow", "disk",
+                    "wheel", "admin", "kvm", "libvirt"}
+FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def fail(message):
+    raise ValueError(message)
+
+
+def config():
+    values = {"USER_PREFIX": "t", "UID_MIN": "20000", "UID_MAX": "29999",
+              "TENANTS_ROOT": "/srv/ai-tenants"}
+    st = os.lstat(CONF)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        fail("unsafe tenants.conf")
+    with open(CONF, encoding="utf-8") as source:
+        for raw in source:
+            line = raw.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                if key.strip() in values:
+                    values[key.strip()] = value.strip().strip('"\'')
+    if not PREFIX_RE.fullmatch(values["USER_PREFIX"]):
+        fail("invalid USER_PREFIX")
+    try:
+        low, high = int(values["UID_MIN"]), int(values["UID_MAX"])
+    except ValueError:
+        fail("invalid UID range")
+    if not 1000 < low < high < 60000:
+        fail("invalid UID range")
+    values["_uid_range"] = (low, high)
+    return values
+
+
+def tenant_account(tenant_id, values):
+    if not TENANT_RE.fullmatch(tenant_id):
+        fail("invalid tenant id")
+    name = values["USER_PREFIX"] + tenant_id
+    try:
+        account = pwd.getpwnam(name)
+    except KeyError:
+        fail("tenant user does not exist")
+    low, high = values["_uid_range"]
+    if not low <= account.pw_uid <= high:
+        fail("tenant uid outside configured range")
+    if account.pw_dir != os.path.join(values["TENANTS_ROOT"], tenant_id):
+        fail("tenant home does not match configured root")
+    try:
+        groups = {grp.getgrgid(gid).gr_name for gid in os.getgrouplist(name, account.pw_gid)}
+    except KeyError:
+        fail("tenant has an unknown group")
+    if groups & (FORBIDDEN_GROUPS | {"telegram-relay"}):
+        fail("tenant belongs to a privileged group")
+    return account
+
+
+def checked_dir(parent_fd, name, uid, gid, mode):
+    fd = os.open(name, FLAGS, dir_fd=parent_fd)
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode) or (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (uid, gid, mode):
+        os.close(fd)
+        fail("unsafe directory: " + name)
+    return fd
+
+
+def root_fd():
+    relay = grp.getgrnam("telegram-relay")
+    fd = os.open(ROOT, FLAGS)
+    try:
+        st = os.fstat(fd)
+        if (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (0, relay.gr_gid, 0o751):
+            fail("unsafe relay root")
+        relay_uid = pwd.getpwnam("telegram-relay").pw_uid
+        for name in ("_state", "_config"):
+            os.close(checked_dir(fd, name, relay_uid, relay.gr_gid, 0o700))
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, relay.gr_gid
+
+
+def ensure_dir(parent_fd, name, uid, gid, mode):
+    try:
+        os.mkdir(name, mode=mode, dir_fd=parent_fd)
+        created = True
+    except FileExistsError:
+        created = False
+    fd = os.open(name, FLAGS, dir_fd=parent_fd)
+    if created:
+        os.fchown(fd, uid, gid)
+        os.fchmod(fd, mode)
+    st = os.fstat(fd)
+    if (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (uid, gid, mode):
+        os.close(fd)
+        fail("unsafe directory: " + name)
+    return fd
+
+
+def run(action, instance, tenant_id=None):
+    if not INSTANCE_RE.fullmatch(instance) or instance == "_state":
+        fail("invalid instance")
+    values = config()
+    if action == "ensure":
+        account = tenant_account(tenant_id, values)
+    root, gid = root_fd()
+    try:
+        if action == "ensure":
+            # Root 0751 gives tenants search-only access by known name.
+            directory = ensure_dir(root, instance, account.pw_uid, gid, 0o2770)
+            try:
+                for leaf in LEAVES:
+                    child = ensure_dir(directory, leaf, account.pw_uid, gid, 0o2770)
+                    try:
+                        # Relay-created files belong to telegram-relay, so
+                        # the tenant needs inherited named-user access.
+                        subprocess.run(
+                            ["setfacl", "-m", f"d:u:{account.pw_name}:rwX", f"/proc/self/fd/{child}"],
+                            pass_fds=(child,), check=True, capture_output=True, text=True,
+                        )
+                    finally:
+                        os.close(child)
+            finally:
+                os.close(directory)
+        else:
+            directory = os.open(instance, FLAGS, dir_fd=root)
+            try:
+                st = os.fstat(directory)
+                if not stat.S_ISDIR(st.st_mode) or st.st_gid != gid or stat.S_IMODE(st.st_mode) != 0o2770:
+                    fail("unsafe instance directory")
+                low, high = values["_uid_range"]
+                if not low <= st.st_uid <= high:
+                    fail("instance owner uid outside configured range")
+                if action == "status":
+                    for leaf in LEAVES:
+                        os.close(checked_dir(directory, leaf, st.st_uid, gid, 0o2770))
+                elif action == "remove":
+                    if set(os.listdir(directory)) != set(LEAVES):
+                        fail("instance directory contains unexpected entries")
+                    for leaf in LEAVES:
+                        child = checked_dir(directory, leaf, st.st_uid, gid, 0o2770)
+                        try:
+                            if os.listdir(child):
+                                fail("queue is not empty: " + leaf)
+                        finally:
+                            os.close(child)
+                    for leaf in LEAVES:
+                        os.rmdir(leaf, dir_fd=directory)
+                    os.rmdir(instance, dir_fd=root)
+            finally:
+                os.close(directory)
+    finally:
+        os.close(root)
+
+
+def main(argv):
+    if len(argv) not in (3, 4) or argv[1] not in ("ensure", "remove", "status") or (argv[1] == "ensure") != (len(argv) == 4):
+        fail("usage: relay-instance ensure <instance> <tenant-id> | remove <instance> | status <instance>")
+    run(argv[1], argv[2], argv[3] if len(argv) == 4 else None)
+    print(f"{argv[1]}: {argv[2]}: ok")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv)
+    except (OSError, ValueError, KeyError) as exc:
+        print("relay-instance: " + str(exc), file=sys.stderr)
+        sys.exit(2)

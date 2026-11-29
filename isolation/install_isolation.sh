@@ -5,18 +5,19 @@ set -euo pipefail
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*"; }
-bridge_user= bridge_group= tenants_root=/srv/ai-tenants claude_bridge= codex_bot=
+bridge_user= bridge_group= tenants_root=/srv/ai-tenants claude_bridge= codex_bot= relay_source=
 image_size=20G disk_quota_gb=4 inodes=1000000 memory_max=3G tenants_memory_max=7G
 hidepid=0 install_clis=0 no_packages=0 dry_run=0 check=0 yes=0 destdir= admin_ids=
 
 while (($#)); do
     case "$1" in
-        --bridge-user|--bridge-group|--tenants-root|--claude-bridge|--codex-bot|--image-size|--disk-quota-gb|--inodes|--memory-max|--tenants-memory-max|--admin-ids|--destdir)
+        --bridge-user|--bridge-group|--tenants-root|--claude-bridge|--codex-bot|--relay-source|--image-size|--disk-quota-gb|--inodes|--memory-max|--tenants-memory-max|--admin-ids|--destdir)
             (($# >= 2)) || die "$1 requires an argument"
             case "$1" in
                 --bridge-user) bridge_user=$2;; --bridge-group) bridge_group=$2;;
                 --tenants-root) tenants_root=$2;; --claude-bridge) claude_bridge=$2;;
                 --codex-bot) codex_bot=$2;; --image-size) image_size=$2;;
+                --relay-source) relay_source=$2;;
                 --disk-quota-gb) disk_quota_gb=$2;; --inodes) inodes=$2;;
                 --memory-max) memory_max=$2;; --tenants-memory-max) tenants_memory_max=$2;;
                 --admin-ids) admin_ids=$2;;
@@ -41,11 +42,16 @@ done
 [[ $inodes =~ ^[0-9]+$ && $inodes -gt 0 ]] || die 'invalid inode limit'
 [[ $memory_max =~ ^[0-9]+[GM]$ && $tenants_memory_max =~ ^[0-9]+[GM]$ ]] || die 'memory limits require a number and G or M'
 [[ -z $admin_ids || $admin_ids =~ ^[0-9]{5,15}(,[0-9]{5,15})*$ ]] || die '--admin-ids must be comma separated ids of 5 to 15 digits'
-for path in "$tenants_root" "$claude_bridge" "$codex_bot" "$destdir"; do
+for path in "$tenants_root" "$claude_bridge" "$codex_bot" "$relay_source" "$destdir"; do
     [[ -z $path || ( $path =~ ^/[A-Za-z0-9_./+-]+$ && $path != */../* && $path != */./* && $path != *'/..' && $path != *'/.' && $path != *'//'*) ]] || die "unsafe path: $path"
 done
 [[ $tenants_root != / && $tenants_root != /proc && $tenants_root != /etc ]] || die 'unsafe tenants root'
 [[ $destdir != / ]] || die 'unsafe staging root'
+if [[ -n $relay_source ]]; then
+    for name in cmd_queue.py registry.py requirements.txt; do
+        [[ -f $relay_source/$name && ! -L $relay_source/$name ]] || die "missing relay source: $relay_source/$name"
+    done
+fi
 if [[ -z $bridge_group ]]; then
     bridge_group="$(id -gn "$bridge_user" 2>/dev/null)" || die "user $bridge_user does not exist; specify --bridge-group for staging"
 fi
@@ -181,6 +187,13 @@ if [[ -z $destdir && $check -eq 0 && $dry_run -eq 0 ]]; then
         apt-get install -y "${missing[@]}"
     fi
     getent group aitenants >/dev/null || groupadd --system aitenants
+    getent group telegram-relay >/dev/null || groupadd --system telegram-relay
+    if ! id telegram-relay >/dev/null 2>&1; then
+        useradd --system --gid telegram-relay --home-dir /var/lib/telegram-ai/relay \
+            --no-create-home --shell /usr/sbin/nologin telegram-relay
+    fi
+    [[ $(id -g telegram-relay) == $(getent group telegram-relay | cut -d: -f3) ]] || die 'telegram-relay user has an unexpected primary group'
+    [[ $(id -u telegram-relay) -gt 0 && $(id -nG telegram-relay) == telegram-relay ]] || die 'telegram-relay user has privileged or unexpected groups'
     # administrator tenants live in their own group, which the network rules do not cover
     if [[ -n $admin_ids ]]; then getent group aitenants-admin >/dev/null || groupadd --system aitenants-admin; fi
 fi
@@ -192,6 +205,17 @@ if (( ! check && ! dry_run )); then
     mkdir -p "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target "$tenants_root")" "$(target /var/backups/ai-tenants/daily)" "$(target /var/backups/ai-tenants/deleted)"
     chmod 0700 "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target /var/backups/ai-tenants/daily)" "$(target /var/backups/ai-tenants/deleted)"
     chmod 0711 "$(target "$tenants_root")"
+    for directory in "$(target /var/lib/telegram-ai/relay)" "$(target /var/lib/telegram-ai/relay/_state)" "$(target /var/lib/telegram-ai/relay/_config)"; do
+        [[ ! -L $directory ]] || die "unsafe symlink: $directory"
+    done
+    mkdir -p "$(target /var/lib/telegram-ai/relay/_state)" "$(target /var/lib/telegram-ai/relay/_config)"
+    chmod 0751 "$(target /var/lib/telegram-ai/relay)"
+    chmod 0700 "$(target /var/lib/telegram-ai/relay/_state)" "$(target /var/lib/telegram-ai/relay/_config)"
+    chmod g-s "$(target /var/lib/telegram-ai/relay)" "$(target /var/lib/telegram-ai/relay/_state)" "$(target /var/lib/telegram-ai/relay/_config)"
+    if [[ -z $destdir ]]; then
+        chown root:telegram-relay /var/lib/telegram-ai/relay
+        chown telegram-relay:telegram-relay /var/lib/telegram-ai/relay/_state /var/lib/telegram-ai/relay/_config
+    fi
 fi
 config_file
 if [[ -z $destdir && $check -eq 0 && $dry_run -eq 0 && $image_size != none ]]; then
@@ -217,13 +241,14 @@ if [[ -z $destdir && $check -eq 0 && $dry_run -eq 0 && $image_size != none ]]; t
     chmod 0711 "$tenants_root"
 fi
 
-for helper in tenant-provision tenant-run tenant-firewall tenant-backup tenant-role tenant-erase m1-migrate-tenant; do
+for helper in tenant-provision tenant-run tenant-firewall tenant-backup tenant-role tenant-erase relay-instance m1-migrate-tenant; do
     write_file "$SOURCE_DIR/bin/$helper" "/usr/local/sbin/$helper" 0755
 done
 write_file "$SOURCE_DIR/sudoers/92-tenant-provision.in" /etc/sudoers.d/92-tenant-provision 0440
 write_file "$SOURCE_DIR/sudoers/93-tenant-run.in" /etc/sudoers.d/93-tenant-run 0440
 write_file "$SOURCE_DIR/sudoers/95-tenant-role.in" /etc/sudoers.d/95-tenant-role 0440
 write_file "$SOURCE_DIR/sudoers/96-tenant-erase.in" /etc/sudoers.d/96-tenant-erase 0440
+write_file "$SOURCE_DIR/sudoers/97-relay-instance.in" /etc/sudoers.d/97-relay-instance 0440
 for unit in ai-tenants-firewall.service ai-tenants-backup.service ai-tenants-backup.timer; do
     write_file "$SOURCE_DIR/systemd/$unit" "/etc/systemd/system/$unit" 0644
 done
@@ -275,6 +300,35 @@ if [[ -n $codex_bot ]]; then
         write_file "$src" "/opt/telegram-ai/mcp/$script" 0644
     done
 fi
+if [[ -n $relay_source ]]; then
+    relay_target="$(target /opt/telegram-ai/relay)"
+    [[ ! -L $relay_target ]] || die "unsafe symlink: $relay_target"
+    if (( ! check && ! dry_run )); then
+        mkdir -p "$relay_target"
+        chmod 0755 "$relay_target"
+        chmod g-s "$relay_target"
+        [[ -n $destdir ]] || chown root:root "$relay_target"
+    fi
+    for name in cmd_queue.py registry.py requirements.txt; do
+        write_file "$relay_source/$name" "/opt/telegram-ai/relay/$name" 0644
+    done
+    if [[ -z $destdir ]]; then
+        if ((check)); then
+            if [[ -x /opt/telegram-ai/relay/.venv/bin/python ]] && /opt/telegram-ai/relay/.venv/bin/python -c 'import cryptography' >/dev/null 2>&1; then
+                note 'OK relay venv'
+            else
+                note 'DIFF relay venv missing or incomplete'; differences=1
+            fi
+        elif ((dry_run)); then
+            note 'PLAN relay venv'
+        else
+            if [[ ! -x /opt/telegram-ai/relay/.venv/bin/python ]]; then
+                python3 -m venv /opt/telegram-ai/relay/.venv
+            fi
+            /opt/telegram-ai/relay/.venv/bin/python -m pip install --disable-pip-version-check -r /opt/telegram-ai/relay/requirements.txt
+        fi
+    fi
+fi
 if [[ -z $destdir && $check -eq 0 && $dry_run -eq 0 ]]; then
     chown root:root /etc/telegram-ai /etc/telegram-ai/tenants.conf /var/lib/telegram-ai/tenants "$tenants_root"
     for path in /opt/telegram-ai /opt/telegram-ai/mcp /opt/telegram-ai/tools; do [[ -d $path ]] && chown root:root "$path" && chmod 0755 "$path"; done
@@ -296,6 +350,7 @@ if [[ -z $destdir && $check -eq 0 && $dry_run -eq 0 ]]; then
 fi
 if ((check)) && [[ -z $destdir ]]; then
     if getent group aitenants >/dev/null; then note 'OK group aitenants'; else note 'DIFF group aitenants missing'; differences=1; fi
+    if getent group telegram-relay >/dev/null && id telegram-relay >/dev/null 2>&1; then note 'OK relay account'; else note 'DIFF relay account missing'; differences=1; fi
     if [[ $image_size != none ]]; then
         if [[ -f /var/lib/telegram-ai/tenants.img ]] && mountpoint -q "$tenants_root"; then note 'OK tenant image mounted'
         else note 'DIFF tenant image or mount missing'; differences=1; fi

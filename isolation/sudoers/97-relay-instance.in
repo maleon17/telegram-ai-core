@@ -1,0 +1,2 @@
+# Arguments are validated again by relay-instance before any filesystem action.
+@BRIDGE_USER@ ALL=(root) NOPASSWD: /usr/local/sbin/relay-instance ensure *, /usr/local/sbin/relay-instance remove *, /usr/local/sbin/relay-instance status *

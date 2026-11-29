@@ -1,0 +1,21 @@
+[Unit]
+Description=Telegram AI instance queue relay
+After=network.target
+
+[Service]
+Type=simple
+User=telegram-relay
+Group=telegram-relay
+UMask=0007
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/telegram-ai/relay
+Environment=JARVIS_RELAY_ROOT=/var/lib/telegram-ai/relay
+Environment=TELEGRAM_AI_CONFIG_DIR=/var/lib/telegram-ai/relay/_config
+ExecStart=/opt/telegram-ai/relay/.venv/bin/python /opt/telegram-ai/relay/cmd_queue.py
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

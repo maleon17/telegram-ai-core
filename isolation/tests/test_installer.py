@@ -62,16 +62,19 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("@BRIDGE_USER@", conf.read_text())
         self.assertIn("loop,prjquota,nodev,nosuid", (self.stage / "etc/fstab").read_text())
         self.assertEqual(stat.S_IMODE((self.stage / "var/backups/ai-tenants/deleted").stat().st_mode) & 0o777, 0o700)
-        for name in ("tenant-provision", "tenant-run", "tenant-firewall", "tenant-backup", "tenant-erase", "m1-migrate-tenant"):
+        for name in ("tenant-provision", "tenant-run", "tenant-firewall", "tenant-backup", "tenant-erase", "relay-instance", "m1-migrate-tenant"):
             path = self.stage / "usr/local/sbin" / name
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755)
             self.assertTrue(path.read_bytes().startswith(b"#!/usr/bin/python3\n"))
-        for name in ("92-tenant-provision", "93-tenant-run", "96-tenant-erase"):
+        for name in ("92-tenant-provision", "93-tenant-run", "96-tenant-erase", "97-relay-instance"):
             path = self.stage / "etc/sudoers.d" / name
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o440)
             self.assertIn(pwd.getpwuid(os.getuid()).pw_name, path.read_text())
         self.assertIn("/usr/local/sbin/tenant-erase [0-9]*",
                       (self.stage / "etc/sudoers.d/96-tenant-erase").read_text())
+        self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai/relay").stat().st_mode), 0o751)
+        self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai/relay/_state").stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai/relay/_config").stat().st_mode), 0o700)
         for name in ("account-limits", "list-sessions", "session-title"):
             self.assertEqual(stat.S_IMODE((self.stage / "opt/telegram-ai/tools" / name).stat().st_mode), 0o755)
         self.assertTrue((self.stage / "opt/telegram-ai/mcp/delegate_to_claude_exchange_mcp.py").exists())
@@ -116,6 +119,8 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((self.stage / "usr/local/sbin/tenant-run").exists())
         self.assertFalse((self.stage / "usr/local/sbin/tenant-erase").exists())
         self.assertFalse((self.stage / "etc/sudoers.d/96-tenant-erase").exists())
+        self.assertFalse((self.stage / "usr/local/sbin/relay-instance").exists())
+        self.assertTrue((self.stage / "var/lib/telegram-ai/relay").exists())
 
     def test_custom_limits_hidepid_and_dry_run(self):
         options = ("--tenants-root", "/srv/custom-tenants", "--disk-quota-gb", "2",
@@ -165,10 +170,23 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.count("MEMORY_MAX=3G"), 1)
         self.assertTrue(result.startswith(original))
 
+    def test_relay_code_stages_at_service_path(self):
+        result = self.run_installer("--relay-source", str(ROOT))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        target = self.stage / "opt/telegram-ai/relay"
+        for name in ("cmd_queue.py", "registry.py", "requirements.txt"):
+            self.assertEqual((target / name).read_bytes(), (ROOT / name).read_bytes())
+            self.assertEqual(stat.S_IMODE((target / name).stat().st_mode), 0o644)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+        self.assertFalse((target / ".venv").exists())
+        self.assertIn("/opt/telegram-ai/relay/.venv/bin/python /opt/telegram-ai/relay/cmd_queue.py",
+                      (ROOT / "isolation/systemd/telegram-ai-relay.service.example").read_text())
+        self.assertEqual(self.run_installer("--relay-source", str(ROOT)).returncode, 0)
+
     @unittest.skipUnless(shutil.which("visudo"), "visudo unavailable; sudoers syntax check skipped")
     def test_visudo(self):
         self.assertEqual(self.run_installer().returncode, 0)
-        for name in ("92-tenant-provision", "93-tenant-run", "96-tenant-erase"):
+        for name in ("92-tenant-provision", "93-tenant-run", "96-tenant-erase", "97-relay-instance"):
             path = self.stage / "etc/sudoers.d" / name
             result = subprocess.run(["visudo", "-cf", str(path)], text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)

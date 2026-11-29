@@ -24,6 +24,7 @@ files=(
     /usr/local/sbin/tenant-provision /usr/local/sbin/tenant-run
     /usr/local/sbin/tenant-firewall /usr/local/sbin/tenant-backup
     /usr/local/sbin/tenant-role /usr/local/sbin/tenant-erase
+    /usr/local/sbin/relay-instance /etc/sudoers.d/97-relay-instance
     /etc/sudoers.d/95-tenant-role /etc/sudoers.d/96-tenant-erase
     /usr/local/sbin/m1-migrate-tenant
     /etc/systemd/system/ai-tenants-firewall.service
@@ -49,6 +50,7 @@ done
 if [[ -z $destdir ]]; then systemctl daemon-reload; fi
 cat <<'EOF'
 Tenant users, /srv/ai-tenants (or your custom root), /var/lib/telegram-ai/tenants.img,
+/var/lib/telegram-ai/relay and the telegram-relay account,
 /etc/telegram-ai/tenants.conf, fstab entries, quotas and local backups were kept.
 Disable BRIDGE_ISOLATION and ISOLATED_TENANTS in each bridge environment before restarting it.
 After verifying the old accounts and backups, remove retained data, users, mount and
