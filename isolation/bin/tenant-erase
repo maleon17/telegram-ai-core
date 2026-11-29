@@ -1,6 +1,7 @@
 #!/usr/bin/python3
-"""Archive and empty a locked, non-administrator tenant's homes."""
+"""Archive and erase a locked, non-administrator tenant's homes and accounts."""
 import fcntl
+import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -55,6 +56,7 @@ def open_homes(conf, tid):
     root_fd = P.open_dir_nofollow(conf["TENANTS_ROOT"])
     homes = []
     users = []
+    orphan_homes = []
     try:
         root_dev = os.fstat(root_fd).st_dev
         for kind in ("main", "delegate"):
@@ -62,8 +64,6 @@ def open_homes(conf, tid):
             try:
                 pw = pwd.getpwnam(user)
             except KeyError:
-                if kind == "main":
-                    die(f"user {user} does not exist")
                 pw = None
             if pw is not None:
                 if pw.pw_dir != home or not conf["_lo"] <= pw.pw_uid <= conf["_hi"]:
@@ -73,20 +73,36 @@ def open_homes(conf, tid):
             try:
                 st = os.stat(name, dir_fd=root_fd, follow_symlinks=False)
             except FileNotFoundError:
-                if kind == "main":
+                if kind == "main" and pw is not None:
                     die(f"home {home} does not exist")
                 continue
-            if pw is None or not stat.S_ISDIR(st.st_mode) or st.st_uid != pw.pw_uid or st.st_dev != root_dev:
+            if not stat.S_ISDIR(st.st_mode) or st.st_dev != root_dev or (pw is not None and st.st_uid != pw.pw_uid):
                 die(f"home {home} is not a real, correctly owned directory on TENANTS_ROOT")
+            if pw is None:
+                if not conf["_lo"] <= st.st_uid <= conf["_hi"]:
+                    die(f"home {home} has an unexpected owner")
+                fd = os.open(name, DIR_FLAGS, dir_fd=root_fd)
+                try:
+                    opened = os.fstat(fd)
+                    if opened.st_ino != st.st_ino or opened.st_dev != root_dev or opened.st_uid != st.st_uid:
+                        die(f"home {home} changed while checking")
+                    if entries(fd):
+                        die(f"home {home} has data but no user")
+                finally:
+                    os.close(fd)
+                orphan_homes.append(home)
+                continue
             fd = os.open(name, DIR_FLAGS, dir_fd=root_fd)
             opened = os.fstat(fd)
             if opened.st_ino != st.st_ino or opened.st_dev != root_dev or opened.st_uid != pw.pw_uid:
                 os.close(fd)
                 die(f"home {home} changed while checking")
             homes.append((kind, fd))
-        if not locked(users[0]):
+        if users and users[0] == P.names(conf, tid, "main")[0] and not locked(users[0]):
             die(f"user {users[0]} is not locked and expired")
-        return homes, users
+        if users and users[0] != P.names(conf, tid, "main")[0] and any(entries(fd) for _kind, fd in homes):
+            die("main user does not exist while delegate home still has data")
+        return homes, users, orphan_homes
     except BaseException:
         for _kind, fd in homes:
             os.close(fd)
@@ -245,42 +261,115 @@ def remove_snapshots(tid):
         os.close(daily_fd)
 
 
+def remove_identity(conf, tid, users, orphan_homes):
+    """Remove only accounts and empty homes that still match this tenant."""
+    try:
+        accounts = []
+        for kind in P.KINDS:
+            expected, home = P.names(conf, tid, kind)
+            if expected not in users:
+                continue
+            if expected != conf["USER_PREFIX"] + tid + ("d" if kind == "delegate" else ""):
+                raise RuntimeError(f"unexpected tenant user name {expected}")
+            if tid in conf["_admins"] or P.role_of(conf, tid, kind) == "admin":
+                raise RuntimeError("administrator role must be revoked first")
+            pw = pwd.getpwnam(expected)
+            if pw.pw_dir != home or not conf["_lo"] <= pw.pw_uid <= conf["_hi"]:
+                raise RuntimeError(f"user {expected} has an unexpected home or uid")
+            P.check_not_privileged(expected)
+            primary = P.grp.getgrgid(pw.pw_gid).gr_name
+            if primary in P.FORBIDDEN_GROUPS or primary == conf.get("ADMIN_GROUP"):
+                raise RuntimeError(f"user {expected} has a privileged primary group")
+            if any(expected in group.gr_mem and group.gr_name == conf.get("ADMIN_GROUP")
+                   for group in P.grp.getgrall()):
+                raise RuntimeError(f"user {expected} belongs to the administrator group")
+            accounts.append((expected, home, pw.pw_uid))
+        for user, _home, _uid in accounts:
+            result = subprocess.run(["/usr/bin/pkill", "-KILL", "-u", user], capture_output=True, text=True, env=SAFE_ENV)
+            if result.returncode not in (0, 1):
+                raise RuntimeError(f"could not stop processes for {user}: {result.stderr.strip()[:200]}")
+        slice_name = f"ai-tenants-{tid}.slice"
+        result = subprocess.run(["/usr/bin/systemctl", "stop", slice_name], capture_output=True, text=True, env=SAFE_ENV)
+        if result.returncode and not any(msg in (result.stderr + result.stdout).lower()
+                                         for msg in ("not loaded", "not found", "could not be found")):
+            raise RuntimeError(f"could not stop {slice_name}: {result.stderr.strip()[:200]}")
+        for user, _home, uid in accounts:
+            result = subprocess.run(["/usr/sbin/setquota", "-P", str(uid), "0", "0", "0", "0",
+                                     conf["TENANTS_ROOT"]], capture_output=True, text=True, env=SAFE_ENV)
+            if result.returncode:
+                raise RuntimeError(f"could not clear quota for {user}: {result.stderr.strip()[:200]}")
+        for user, _home, _uid in accounts:
+            result = subprocess.run(["/usr/sbin/userdel", user], capture_output=True, text=True, env=SAFE_ENV)
+            if result.returncode:
+                raise RuntimeError(f"could not delete user {user}: {result.stderr.strip()[:200]}")
+        home_left = []
+        for _user, home, _uid in accounts:
+            try:
+                os.rmdir(home)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+                home_left.append(home)
+        for home in orphan_homes:
+            try:
+                os.rmdir(home)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                    raise
+                home_left.append(home)
+        for user, _home, _uid in accounts:
+            path = P.sudoers_path(user)
+            if os.path.lexists(path):
+                os.unlink(path)
+        if accounts:
+            syslog.syslog(syslog.LOG_AUTH | syslog.LOG_NOTICE,
+                          f"removed tenant identity {tid}; users={','.join(user for user, _home, _uid in accounts)}")
+        if home_left:
+            return {"identity_removed": False, "identity_error": "home directories are not empty", "home_left": home_left}
+        return {"identity_removed": True}
+    except (OSError, RuntimeError, KeyError, SystemExit) as exc:
+        return {"identity_removed": False, "identity_error": str(exc) or "identity validation failed"}
+
+
 def erase(conf, tid):
     if tid in conf["_admins"]:
         die("administrator role must be revoked first")
-    homes, users = open_homes(conf, tid)
+    homes, users, orphan_homes = open_homes(conf, tid)
     try:
         count = size = 0
         for _kind, fd in homes:
             found, bytes_needed = inspect_tree(fd, os.fstat(fd).st_dev)
             count += found
             size += bytes_needed
+        if users:
+            for user in users:
+                stopped = subprocess.run(["/usr/bin/pkill", "-KILL", "-u", user], capture_output=True, text=True, env=SAFE_ENV)
+                if stopped.returncode not in (0, 1):
+                    raise RuntimeError(f"could not stop processes for {user}: {stopped.stderr.strip()[:200]}")
+            # A stopped tenant cannot keep changing its tree; size and device checks now describe the archive input.
+            count = size = 0
+            for _kind, fd in homes:
+                found, bytes_needed = inspect_tree(fd, os.fstat(fd).st_dev)
+                count += found
+                size += bytes_needed
         if count == 0:
             remove_snapshots(tid)
-            return {"id": tid, "already_empty": True}
-        for user in users:
-            result = subprocess.run(["/usr/bin/pkill", "-KILL", "-u", user], capture_output=True, text=True, env=SAFE_ENV)
-            if result.returncode not in (0, 1):
-                raise RuntimeError(f"could not stop processes for {user}: {result.stderr.strip()[:200]}")
-        # A stopped tenant cannot keep changing its tree; size and device checks now describe the archive input.
-        count = size = 0
-        for _kind, fd in homes:
-            found, bytes_needed = inspect_tree(fd, os.fstat(fd).st_dev)
-            count += found
-            size += bytes_needed
-        if count == 0:
-            remove_snapshots(tid)
-            return {"id": tid, "already_empty": True}
-        path, archive_bytes = archive_homes(tid, homes, size, count)
-        removed = sum(empty_tree(fd, os.fstat(fd).st_dev) for _kind, fd in homes)
-        snapshots = remove_snapshots(tid)
-        syslog.syslog(syslog.LOG_AUTH | syslog.LOG_NOTICE,
-                      f"erased tenant {tid} requested by {os.environ.get('SUDO_USER') or 'root'}; archive={path}")
-        return {"id": tid, "archive": path, "archive_bytes": archive_bytes,
-                "removed_entries": removed, "removed_snapshots": snapshots}
+            result = {"id": tid, "already_empty": True}
+        else:
+            path, archive_bytes = archive_homes(tid, homes, size, count)
+            removed = sum(empty_tree(fd, os.fstat(fd).st_dev) for _kind, fd in homes)
+            snapshots = remove_snapshots(tid)
+            syslog.syslog(syslog.LOG_AUTH | syslog.LOG_NOTICE,
+                          f"erased tenant {tid} requested by {os.environ.get('SUDO_USER') or 'root'}; archive={path}")
+            result = {"id": tid, "archive": path, "archive_bytes": archive_bytes,
+                      "removed_entries": removed, "removed_snapshots": snapshots}
     finally:
         for _kind, fd in homes:
             os.close(fd)
+    result.update(remove_identity(conf, tid, users, orphan_homes))
+    return result
 
 
 def main(argv):

@@ -622,17 +622,22 @@ class TenantEraseTests(unittest.TestCase):
         (self.daily / "old.tar.gz").write_text("old")
         self.helper.BACKUP_DEST = str(self.daily.parent)
         self.conf = {"TENANTS_ROOT": str(self.root), "USER_PREFIX": "t", "_lo": 1, "_hi": 60000,
-                     "_admins": frozenset(), "REGISTRY_DIR": str(base / "registry")}
+                     "_admins": frozenset(), "ADMIN_GROUP": "aitenants-admin", "REGISTRY_DIR": str(base / "registry")}
         uid = os.getuid()
-        self.pw = {"t123456": mock.Mock(pw_dir=str(self.home), pw_uid=uid),
-                   "t123456d": mock.Mock(pw_dir=str(self.delegate), pw_uid=uid)}
+        self.pw = {"t123456": mock.Mock(pw_dir=str(self.home), pw_uid=uid, pw_gid=123),
+                   "t123456d": mock.Mock(pw_dir=str(self.delegate), pw_uid=uid, pw_gid=123)}
         self.commands = []
+        self.events = []
         self.shadow_line = "t123456:!locked:0:0:99999:7::1:"
+        self.helper.P.SUDOERS_DIR = str(base / "sudoers")
+        Path(self.helper.P.SUDOERS_DIR).mkdir()
         patches = [
             mock.patch.object(self.helper.pwd, "getpwnam", side_effect=lambda user: self.pw[user]),
             mock.patch.object(self.helper.subprocess, "run", side_effect=self.run_command),
             mock.patch.object(self.helper.syslog, "syslog"),
             mock.patch.object(self.helper.shutil, "disk_usage", return_value=mock.Mock(free=10**15)),
+            mock.patch.object(self.helper.P.grp, "getgrgid", return_value=mock.Mock(gr_name="aitenants")),
+            mock.patch.object(self.helper.P.grp, "getgrall", return_value=[]),
         ]
         for patcher in patches:
             patcher.start()
@@ -642,6 +647,11 @@ class TenantEraseTests(unittest.TestCase):
         if cmd[:2] == ["/usr/bin/getent", "shadow"]:
             return mock.Mock(returncode=0, stderr="", stdout=self.shadow_line)
         self.commands.append(cmd)
+        self.events.append(cmd[0].rsplit("/", 1)[-1])
+        if cmd[0] == "/usr/sbin/userdel":
+            self.pw.pop(cmd[1])
+        if cmd[0] in ("/usr/bin/systemctl", "/usr/sbin/setquota", "/usr/sbin/userdel"):
+            return mock.Mock(returncode=0, stderr="", stdout="")
         return mock.Mock(returncode=1, stderr="", stdout="")
 
     def test_rejects_static_and_dynamic_admins_without_changes(self):
@@ -685,6 +695,8 @@ class TenantEraseTests(unittest.TestCase):
                 self.helper.erase(self.conf, "123456")
         self.assertTrue((self.home / "data.txt").exists())
         self.assertTrue(self.daily.exists())
+        self.assertFalse(any(cmd[0] in ("/usr/sbin/userdel", "/usr/sbin/setquota", "/usr/bin/systemctl")
+                             for cmd in self.commands))
 
     def test_failed_archive_verification_preserves_everything(self):
         real_open = tarfile.open
@@ -703,17 +715,165 @@ class TenantEraseTests(unittest.TestCase):
         self.assertTrue((self.home / "data.txt").exists())
         self.assertTrue(self.daily.exists())
         self.assertEqual(list((self.daily.parent.parent / "deleted").glob("*")), [])
+        self.assertFalse(any(cmd[0] in ("/usr/sbin/userdel", "/usr/sbin/setquota", "/usr/bin/systemctl")
+                             for cmd in self.commands))
+
+    def test_failed_tree_cleanup_preserves_identity(self):
+        with mock.patch.object(self.helper, "empty_tree", side_effect=OSError("wipe failed")):
+            with self.assertRaisesRegex(OSError, "wipe failed"):
+                self.helper.erase(self.conf, "123456")
+        self.assertEqual(set(self.pw), {"t123456", "t123456d"})
+        self.assertFalse(any(cmd[0] in ("/usr/sbin/userdel", "/usr/sbin/setquota", "/usr/bin/systemctl")
+                             for cmd in self.commands))
+
+    def test_identity_operations_follow_archived_and_emptied_data(self):
+        timeline = self.events
+        archive = self.helper.archive_homes
+        empty = self.helper.empty_tree
+        rmdir = os.rmdir
+        sudoers = Path(self.helper.P.sudoers_path("t123456"))
+        sudoers.write_text("stale")
+
+        def record_archive(*args):
+            timeline.append("archive")
+            return archive(*args)
+
+        def record_empty(*args):
+            timeline.append("empty")
+            return empty(*args)
+
+        def record_rmdir(path, **kwargs):
+            if path in (str(self.home), str(self.delegate)):
+                timeline.append("rmdir_home")
+            return rmdir(path, **kwargs)
+
+        with mock.patch.object(self.helper, "archive_homes", side_effect=record_archive), \
+                mock.patch.object(self.helper, "empty_tree", side_effect=record_empty), \
+                mock.patch.object(self.helper.os, "rmdir", side_effect=record_rmdir):
+            result = self.helper.erase(self.conf, "123456")
+        self.assertTrue(result["identity_removed"])
+        self.assertLess(timeline.index("archive"), timeline.index("empty"))
+        self.assertLess(timeline.index("empty"), timeline.index("systemctl"))
+        self.assertLess(timeline.index("systemctl"), timeline.index("setquota"))
+        self.assertLess(timeline.index("setquota"), timeline.index("userdel"))
+        self.assertLess(timeline.index("userdel"), timeline.index("rmdir_home"))
+        self.assertEqual([cmd[1] for cmd in self.commands if cmd[0] == "/usr/sbin/userdel"],
+                         ["t123456", "t123456d"])
+        self.assertEqual([cmd[2:7] for cmd in self.commands if cmd[0] == "/usr/sbin/setquota"],
+                         [[str(os.getuid()), "0", "0", "0", "0"]] * 2)
+        self.assertFalse(sudoers.exists())
+
+    def test_userdel_failure_keeps_data_success_and_can_retry(self):
+        original = self.run_command
+
+        def fail_userdel(cmd, **kwargs):
+            if cmd[:2] == ["/usr/sbin/userdel", "t123456"]:
+                self.commands.append(cmd)
+                return mock.Mock(returncode=1, stderr="userdel failed", stdout="")
+            return original(cmd, **kwargs)
+
+        with mock.patch.object(self.helper.subprocess, "run", side_effect=fail_userdel):
+            result = self.helper.erase(self.conf, "123456")
+        self.assertIn("archive", result)
+        self.assertTrue(result["removed_entries"])
+        self.assertFalse(result["identity_removed"])
+        self.assertIn("userdel failed", result["identity_error"])
+        self.assertTrue(self.home.exists())
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.assertEqual(self.helper.erase(self.conf, "123456"),
+                         {"id": "123456", "already_empty": True, "identity_removed": True})
+
+    def test_partial_userdel_failure_can_retry_without_new_archive(self):
+        original = self.run_command
+
+        def fail_delegate(cmd, **kwargs):
+            if cmd[:2] == ["/usr/sbin/userdel", "t123456d"]:
+                return mock.Mock(returncode=1, stderr="delegate failure", stdout="")
+            return original(cmd, **kwargs)
+
+        with mock.patch.object(self.helper.subprocess, "run", side_effect=fail_delegate):
+            result = self.helper.erase(self.conf, "123456")
+        self.assertFalse(result["identity_removed"])
+        self.assertNotIn("t123456", self.pw)
+        self.assertIn("t123456d", self.pw)
+        self.assertEqual(self.helper.erase(self.conf, "123456"),
+                         {"id": "123456", "already_empty": True, "identity_removed": True})
+        self.assertEqual(len(list(Path(result["archive"]).parent.glob("*.tar.gz"))), 1)
+
+    def test_invalid_uid_and_user_name_never_reach_userdel(self):
+        self.pw["t123456"].pw_uid = 60001
+        with self.assertRaises(SystemExit):
+            self.helper.erase(self.conf, "123456")
+        self.assertFalse(any(cmd[0] == "/usr/sbin/userdel" for cmd in self.commands))
+        self.pw["t123456"].pw_uid = os.getuid()
+        names = self.helper.P.names
+
+        def bad_name(conf, tid, kind):
+            user, home = names(conf, tid, kind)
+            return ("wrong" if kind == "main" else user), home
+
+        with mock.patch.object(self.helper.P, "names", side_effect=bad_name):
+            result = self.helper.remove_identity(self.conf, "123456", ["wrong"], [])
+        self.assertFalse(result["identity_removed"])
+        self.assertFalse(any(cmd[0] == "/usr/sbin/userdel" for cmd in self.commands))
+
+    def test_privileged_group_blocks_identity_removal(self):
+        with mock.patch.object(self.helper.P.grp, "getgrgid", return_value=mock.Mock(gr_name="sudo")):
+            result = self.helper.erase(self.conf, "123456")
+        self.assertFalse(result["identity_removed"])
+        self.assertIn("privileged primary group", result["identity_error"])
+        self.assertFalse(any(cmd[0] == "/usr/sbin/userdel" for cmd in self.commands))
+
+    def test_nonempty_home_is_reported_without_recursive_removal(self):
+        original = self.run_command
+
+        def write_after_wipe(cmd, **kwargs):
+            if cmd[:2] == ["/usr/sbin/userdel", "t123456"]:
+                (self.home / "new.txt").write_text("new")
+            return original(cmd, **kwargs)
+
+        with mock.patch.object(self.helper.subprocess, "run", side_effect=write_after_wipe):
+            result = self.helper.erase(self.conf, "123456")
+        self.assertFalse(result["identity_removed"])
+        self.assertIn("not empty", result["identity_error"])
+        self.assertEqual(result["home_left"], [str(self.home)])
+        self.assertEqual((self.home / "new.txt").read_text(), "new")
+        self.assertFalse(self.delegate.exists())
+
+    def test_absent_slice_is_not_an_identity_failure(self):
+        original = self.run_command
+
+        def absent_slice(cmd, **kwargs):
+            if cmd[0] == "/usr/bin/systemctl":
+                self.commands.append(cmd)
+                return mock.Mock(returncode=5, stderr="Unit ai-tenants-123456.slice not loaded.", stdout="")
+            return original(cmd, **kwargs)
+
+        with mock.patch.object(self.helper.subprocess, "run", side_effect=absent_slice):
+            result = self.helper.erase(self.conf, "123456")
+        self.assertTrue(result["identity_removed"])
+        identity_logs = [call.args[1] for call in self.helper.syslog.syslog.call_args_list
+                         if len(call.args) > 1 and "removed tenant identity" in call.args[1]]
+        self.assertEqual(len(identity_logs), 1)
+        self.assertIn("t123456,t123456d", identity_logs[0])
+        self.assertNotIn("archive=", identity_logs[0])
+
+    def test_delegate_account_without_home_is_removed(self):
+        shutil.rmtree(self.delegate)
+        result = self.helper.erase(self.conf, "123456")
+        self.assertTrue(result["identity_removed"])
+        self.assertEqual(self.pw, {})
 
     def test_success_then_already_empty(self):
-        mode = stat.S_IMODE(self.home.stat().st_mode)
         result = self.helper.erase(self.conf, "123456")
         self.assertEqual(result["id"], "123456")
         self.assertGreater(result["archive_bytes"], 0)
         self.assertGreater(result["removed_entries"], 0)
         self.assertEqual(result["removed_snapshots"], 1)
-        self.assertEqual([p.name for p in self.home.iterdir()], [])
-        self.assertEqual([p.name for p in self.delegate.iterdir()], [])
-        self.assertEqual((self.home.stat().st_uid, stat.S_IMODE(self.home.stat().st_mode)), (os.getuid(), mode))
+        self.assertTrue(result["identity_removed"])
+        self.assertFalse(self.home.exists())
+        self.assertFalse(self.delegate.exists())
+        self.assertEqual(self.pw, {})
         self.assertFalse(self.daily.exists())
         self.assertEqual(self.outside.read_text(), "outside")
         with tarfile.open(result["archive"]) as archive:
@@ -725,7 +885,8 @@ class TenantEraseTests(unittest.TestCase):
             self.assertNotIn("main/.exchange/queue.txt", names)
             self.assertNotIn("main/.cache/cache.txt", names)
         self.assertEqual(stat.S_IMODE(Path(result["archive"]).stat().st_mode), 0o600)
-        self.assertEqual(self.helper.erase(self.conf, "123456"), {"id": "123456", "already_empty": True})
+        self.assertEqual(self.helper.erase(self.conf, "123456"),
+                         {"id": "123456", "already_empty": True, "identity_removed": True})
         self.assertEqual(len(list(Path(result["archive"]).parent.glob("*.tar.gz"))), 1)
 
     def test_empty_home_drops_daily_snapshots_without_archive(self):
@@ -733,9 +894,33 @@ class TenantEraseTests(unittest.TestCase):
         shutil.rmtree(self.delegate)
         self.home.mkdir()
         self.delegate.mkdir()
-        self.assertEqual(self.helper.erase(self.conf, "123456"), {"id": "123456", "already_empty": True})
+        self.assertEqual(self.helper.erase(self.conf, "123456"),
+                         {"id": "123456", "already_empty": True, "identity_removed": True})
         self.assertFalse(self.daily.exists())
         self.assertFalse((self.daily.parent.parent / "deleted").exists())
+        self.assertFalse(self.home.exists())
+        self.assertFalse(self.delegate.exists())
+
+    def test_file_appearing_before_process_stop_is_archived(self):
+        shutil.rmtree(self.home)
+        shutil.rmtree(self.delegate)
+        self.home.mkdir()
+        self.delegate.mkdir()
+        original = self.run_command
+        wrote = False
+
+        def write_before_stop(cmd, **kwargs):
+            nonlocal wrote
+            if cmd[:2] == ["/usr/bin/pkill", "-KILL"] and not wrote:
+                (self.home / "late.txt").write_text("late")
+                wrote = True
+            return original(cmd, **kwargs)
+
+        with mock.patch.object(self.helper.subprocess, "run", side_effect=write_before_stop):
+            result = self.helper.erase(self.conf, "123456")
+        self.assertTrue(result["identity_removed"])
+        with tarfile.open(result["archive"]) as archive:
+            self.assertIn("main/late.txt", archive.getnames())
 
     def test_foreign_filesystem_is_refused(self):
         original = os.stat
