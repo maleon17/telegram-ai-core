@@ -29,7 +29,6 @@ import signal
 import subprocess
 import sys
 import syslog
-import time
 
 CONF_PATH = os.environ.get("TENANT_PROVISION_CONF", "/etc/telegram-ai/tenants.conf")
 PROVISION = "/usr/local/sbin/tenant-provision"
@@ -167,14 +166,8 @@ def check_tenant(opts):
         problems.append("administrator sudoers entry does not match the role")
     if problems:
         die("tenant inconsistent: " + "; ".join(problems))
-    shadow = subprocess.run(["/usr/bin/getent", "shadow", info["user"]], capture_output=True, text=True)
-    fields = shadow.stdout.strip().split(":")
-    if len(fields) > 7 and fields[7]:
-        try:
-            if int(fields[7]) <= int(time.time() // 86400):
-                die("tenant account is locked or expired")
-        except ValueError:
-            die("tenant account expiry is not readable")
+    if info.get("locked") is not False:
+        die("tenant account is locked or expired")
     import pwd
     return info, pwd.getpwuid(info["uid"])
 

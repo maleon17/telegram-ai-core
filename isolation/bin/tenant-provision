@@ -11,6 +11,7 @@ a tenant cannot redirect the helper by planting a link inside its own tree.
     tenant-provision ensure <id> [--kind main|delegate]
     tenant-provision status <id> [--kind main|delegate]
     tenant-provision lock   <id> [--kind main|delegate]
+    tenant-provision unlock <id> [--kind main|delegate]
 
 `ensure` is idempotent. Any inconsistency (user exists with another home, uid
 outside the range, membership in a privileged group, a symlink where a
@@ -26,6 +27,7 @@ import stat
 import subprocess
 import sys
 import syslog
+import time
 
 CONF_PATH = os.environ.get("TENANT_PROVISION_CONF", "/etc/telegram-ai/tenants.conf")
 DEFAULTS = {
@@ -285,6 +287,24 @@ def check_not_privileged(user):
     # The primary group must not be a privileged one either (checked via gid by caller).
 
 
+def shadow_state(user):
+    """Read password protection and account expiry once for status and lock transitions.
+
+    A leading ! disables password login for every tenant, including active ones.
+    Account expiry is the access lock enforced by tenant-run.
+    """
+    res = run(["/usr/bin/getent", "shadow", user])
+    fields = res.stdout.strip().split(":")
+    if res.returncode != 0 or len(fields) < 9 or fields[0] != user:
+        die(f"could not read shadow entry for {user}")
+    expiry = fields[7]
+    try:
+        expired = bool(expiry) and int(expiry) <= int(time.time() // 86400)
+    except ValueError:
+        die(f"account expiry is not readable for {user}")
+    return {"password_locked": fields[1].startswith("!"), "expiry": expiry, "locked": expired}
+
+
 def open_dir_nofollow(path_or_name, dir_fd=None):
     return os.open(path_or_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
 
@@ -500,8 +520,9 @@ def status(conf, tid, kind):
     try:
         pw = pwd.getpwnam(user)
     except KeyError:
-        return {"id": tid, "kind": kind, "user": user, "exists": False}
+        return {"id": tid, "kind": kind, "user": user, "exists": False, "locked": False}
     info = {"id": tid, "kind": kind, "user": user, "exists": True, "uid": pw.pw_uid, "home": pw.pw_dir,
+            "locked": shadow_state(user)["locked"],
             "home_ok": pw.pw_dir == home, "group_ok": pw.pw_gid == ginfo.gr_gid,
             "role": role, "sudoers_ok": sudoers_ok(user, role),
             "uid_in_range": conf["_lo"] <= pw.pw_uid <= conf["_hi"],
@@ -524,6 +545,8 @@ def lock(conf, tid, kind):
     pw = check_existing_user(conf, user, home, ginfo.gr_gid)
     if pw is None:
         die(f"user {user} does not exist")
+    check_not_privileged(user)
+    shadow_state(user)
     res = run(["/usr/sbin/usermod", "-L", "-e", "1", user])
     if res.returncode != 0:
         die(f"usermod failed: {res.stderr.strip()[:200]}")
@@ -532,14 +555,33 @@ def lock(conf, tid, kind):
     return {"id": tid, "kind": kind, "user": user, "locked": True}
 
 
+def unlock(conf, tid, kind):
+    user, home = names(conf, tid, kind)
+    ginfo = group_info(conf, role_of(conf, tid, kind))
+    pw = check_existing_user(conf, user, home, ginfo.gr_gid)
+    if pw is None:
+        die(f"user {user} does not exist")
+    check_not_privileged(user)
+    before = shadow_state(user)
+    if not before["password_locked"]:
+        die(f"password of user {user} is not locked")
+    changed = bool(before["expiry"])
+    if changed:
+        res = run(["/usr/sbin/usermod", "-e", "", user])
+        if res.returncode != 0:
+            die(f"usermod failed: {res.stderr.strip()[:200]}")
+    log(f"unlocked user {user}" if changed else f"user {user} already unlocked")
+    return {"id": tid, "kind": kind, "user": user, "unlocked": True, "was_locked": before["locked"]}
+
+
 def main(argv):
     syslog.openlog("tenant-provision", 0, syslog.LOG_AUTH)
     os.umask(0o077)
     if os.geteuid() != 0:
         die("must run as root")
     args = argv[1:]
-    if len(args) < 2 or args[0] not in ("ensure", "status", "lock"):
-        die("usage: tenant-provision ensure|status|lock <id> [--kind main|delegate]")
+    if len(args) < 2 or args[0] not in ("ensure", "status", "lock", "unlock"):
+        die("usage: tenant-provision ensure|status|lock|unlock <id> [--kind main|delegate]")
     action, tid, rest = args[0], args[1], args[2:]
     kind = "main"
     if rest:
@@ -551,7 +593,7 @@ def main(argv):
         die("the id must be 5 to 15 digits")
     conf = load_conf()
     validate_conf(conf)
-    result = {"ensure": provision, "status": status, "lock": lock}[action](conf, tid, kind)
+    result = {"ensure": provision, "status": status, "lock": lock, "unlock": unlock}[action](conf, tid, kind)
     print(json.dumps(result, ensure_ascii=False))
 
 

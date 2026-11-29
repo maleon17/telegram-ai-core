@@ -72,6 +72,8 @@ class InstallerTests(unittest.TestCase):
             self.assertIn(pwd.getpwuid(os.getuid()).pw_name, path.read_text())
         self.assertIn("/usr/local/sbin/tenant-erase [0-9]*",
                       (self.stage / "etc/sudoers.d/96-tenant-erase").read_text())
+        self.assertIn("/usr/local/sbin/tenant-provision unlock *",
+                      (self.stage / "etc/sudoers.d/92-tenant-provision").read_text())
         self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai/relay").stat().st_mode), 0o751)
         self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai/relay/_state").stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai/relay/_config").stat().st_mode), 0o700)
@@ -245,6 +247,134 @@ class ProvisionLogicTests(unittest.TestCase):
         with mock.patch.object(self.helper.os, "lstat", return_value=fake_stat):
             self.helper.validate_conf(conf)
         self.assertEqual(conf["_quota_kb"], 1024)
+
+
+class TenantUnlockTests(unittest.TestCase):
+    """Exercise account transitions with fake passwd/shadow entries and no system changes."""
+
+    def setUp(self):
+        self.provision = load_helper("tenant-provision")
+        self.runner = load_helper("tenant-run")
+        self.temp = tempfile.TemporaryDirectory(dir=Path(__file__).parent)
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.conf = dict(self.provision.DEFAULTS, TENANTS_ROOT=str(self.base), REGISTRY_DIR=str(self.base / "registry"),
+                         _lo=20000, _hi=29999, _admins=frozenset(), _quota_kb=0, _admin_quota_kb=0,
+                         _inodes=0, _bridge_gid=None)
+        self.uid = 20001
+        self.home = str(self.base / "123456")
+        self.password = "!locked"
+        self.expiry = ""
+        self.exists = True
+        self.group = mock.Mock(gr_name="aitenants", gr_gid=20002)
+        self.pw = mock.Mock(pw_name="t123456", pw_uid=self.uid, pw_gid=20002, pw_dir=self.home)
+        self.groups = []
+        self.commands = []
+        for target, name, value, use_side_effect in (
+                (self.provision.grp, "getgrnam", self.group, False),
+                (self.provision.grp, "getgrall", self.groups, False),
+                (self.provision.pwd, "getpwnam", self.fake_pw, True),
+                (self.provision, "run", self.fake_run, True),
+                (self.provision, "log", lambda _message: None, True),
+                (self.provision, "apply_sudoers", lambda *_args: None, True)):
+            patcher = mock.patch.object(target, name, **({"side_effect": value} if use_side_effect else {"return_value": value}))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def fake_pw(self, _user):
+        if not self.exists:
+            raise KeyError("missing")
+        return self.pw
+
+    def fake_run(self, command):
+        self.commands.append(command)
+        if command[:2] == ["/usr/bin/getent", "shadow"]:
+            return mock.Mock(returncode=0, stdout=f"t123456:{self.password}:0:0:99999:7::{self.expiry}:\n", stderr="")
+        if command[:3] == ["/usr/sbin/usermod", "-L", "-e"]:
+            self.password, self.expiry = "!locked", command[3]
+        elif command[:3] == ["/usr/sbin/usermod", "-e", ""]:
+            self.expiry = ""
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    def test_lock_unlock_status_and_runner_reuse_same_tenant(self):
+        self.expiry = ""
+        self.assertFalse(self.provision.shadow_state("t123456")["locked"])
+        self.provision.lock(self.conf, "123456", "main")
+        self.assertEqual(self.expiry, "1")
+        self.assertTrue(self.provision.shadow_state("t123456")["locked"])
+        info = self._status()
+        self.assertTrue(info["locked"])
+        with self.assertRaisesRegex(SystemExit, "2"):
+            self._run_check(info)
+        result = self.provision.unlock(self.conf, "123456", "main")
+        self.assertEqual(result, {"id": "123456", "kind": "main", "user": "t123456",
+                                  "unlocked": True, "was_locked": True})
+        self.assertEqual(self.expiry, "")
+        self.assertEqual(self.password, "!locked")
+        info = self._status()
+        self.assertFalse(info["locked"])
+        self._run_check(info)
+        self.assertEqual(self.provision.unlock(self.conf, "123456", "main")["was_locked"], False)
+        self.assertEqual(sum(cmd[:3] == ["/usr/sbin/usermod", "-e", ""] for cmd in self.commands), 1)
+
+    def _status(self):
+        with mock.patch.object(self.provision.os, "lstat", side_effect=FileNotFoundError):
+            return self.provision.status(self.conf, "123456", "main")
+
+    def _run_check(self, info):
+        info.update(home_ok=True, group_ok=True, uid_in_range=True, privileged_groups=[],
+                    dir_private_ok=True, dir_owner_ok=True, dir_is_symlink=False, sudoers_ok=True)
+        result = mock.Mock(returncode=0, stdout=json.dumps(info), stderr="")
+        with mock.patch.object(self.runner.subprocess, "run", return_value=result), \
+                mock.patch("pwd.getpwuid", return_value=self.pw):
+            self.runner.check_tenant({"id": "123456", "kind": "main"})
+
+    def test_refuses_missing_foreign_and_privileged_users(self):
+        self.exists = False
+        with self.assertRaises(SystemExit):
+            self.provision.unlock(self.conf, "123456", "main")
+        self.exists = True
+        for attr, bad in (("pw_uid", 19999), ("pw_dir", "/other"), ("pw_gid", 9)):
+            original = getattr(self.pw, attr)
+            setattr(self.pw, attr, bad)
+            with self.assertRaises(SystemExit, msg=attr):
+                self.provision.unlock(self.conf, "123456", "main")
+            setattr(self.pw, attr, original)
+        self.groups.append(mock.Mock(gr_name="sudo", gr_mem=["t123456"]))
+        with self.assertRaises(SystemExit):
+            self.provision.unlock(self.conf, "123456", "main")
+        self.assertFalse(any(cmd[:2] == ["/usr/sbin/usermod", "-e"] for cmd in self.commands))
+
+    def test_delegate_and_password_protection(self):
+        self.pw.pw_name = "t123456d"
+        self.pw.pw_dir = str(self.base / "123456-delegate")
+        self.expiry = "1"
+        original = self.fake_run
+        def delegate_run(command):
+            result = original(command)
+            if command[:2] == ["/usr/bin/getent", "shadow"]:
+                result.stdout = result.stdout.replace("t123456:", "t123456d:")
+            return result
+        with mock.patch.object(self.provision, "run", side_effect=delegate_run):
+            self.assertTrue(self.provision.unlock(self.conf, "123456", "delegate")["was_locked"])
+            self.assertEqual(self.expiry, "")
+            self.password = "hash"
+            with self.assertRaises(SystemExit):
+                self.provision.unlock(self.conf, "123456", "delegate")
+        self.assertFalse(any("-U" in command for command in self.commands))
+
+    def test_ensure_does_not_clear_expiry(self):
+        self.provision.lock(self.conf, "123456", "main")
+        with mock.patch.object(self.provision, "open_dir_nofollow", side_effect=lambda *_a, **_k: os.open(self.base, os.O_RDONLY)), \
+                mock.patch.object(self.provision, "ensure_dir"), \
+                mock.patch.object(self.provision, "share_codex_auth_with_delegate"), \
+                mock.patch.object(self.provision, "apply_disk_quota", return_value=False), \
+                mock.patch.object(self.provision.os, "stat", return_value=mock.Mock(st_mode=stat.S_IFDIR | 0o700,
+                                                                                    st_uid=self.uid, st_gid=20002)), \
+                mock.patch.object(self.provision, "acl_exact", return_value=True):
+            self.provision.provision(self.conf, "123456", "main")
+        self.assertEqual(self.expiry, "1")
+        self.assertFalse(any(cmd[:2] == ["/usr/sbin/usermod", "-e"] for cmd in self.commands))
 
 
 class AdministratorRoleTests(unittest.TestCase):
