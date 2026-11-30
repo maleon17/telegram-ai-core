@@ -152,6 +152,7 @@ _QUEUE_LEGACY_NAMES = {
 }
 _QUEUE_FDS = {}
 _QUEUE_FDS_LOCK = threading.Lock()
+_PERSONA_LANG_FDS = {}
 
 
 RETIRED_QUEUE_FD_GRACE_S = 120
@@ -173,10 +174,10 @@ def _retire_queue_fd(fd):
 
 def _queue_dir(instance_id, leaf):
     """Return a stable Linux directory-fd path; never follow tenant links."""
-    if leaf not in _QUEUE_LEGACY_NAMES or (RELAY_ROOT and not _safe_instance_id(instance_id)):
+    if leaf not in (*_QUEUE_LEGACY_NAMES, "personas") or (RELAY_ROOT and not _safe_instance_id(instance_id)):
         raise ValueError("invalid queue instance or leaf")
     if not RELAY_ROOT:
-        if _QUEUE_LEGACY_NAMES[leaf] is None:
+        if leaf == "personas" or _QUEUE_LEGACY_NAMES[leaf] is None:
             raise ValueError("tool context is managed by the watcher")
         return globals()[_QUEUE_LEGACY_NAMES[leaf]]
     key = (instance_id, leaf)
@@ -507,8 +508,10 @@ def _persona_product(path):
     return registry.component(name) or {}
 
 
-def _persona_dir_for(path):
+def _persona_dir_for(path, instance_id=None):
     """That product's persona directory, or None when it is not installed."""
+    if RELAY_ROOT:
+        return _queue_dir(instance_id, "personas")
     codex = path.startswith("/xpersona")
     override = os.environ.get("JARVIS_XPERSONA_DIR" if codex else "JARVIS_PERSONA_DIR")
     if override:
@@ -517,6 +520,47 @@ def _persona_dir_for(path):
     if not entry:
         return None
     return entry.get("persona_dir") or os.path.join(entry["path"], "personas")
+
+
+def _persona_template_dir_for(path, persona_dir):
+    if not RELAY_ROOT:
+        return persona_dir
+    entry = _persona_product(path)
+    return os.path.join(entry["path"], "personas") if entry.get("path") else None
+
+
+def _persona_lang_dir(persona_dir, create=False):
+    """Keep a stable descriptor for .lang in instance mode."""
+    if not RELAY_ROOT:
+        return os.path.join(persona_dir, ".lang")
+    with _QUEUE_FDS_LOCK:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        parent = os.dup(int(persona_dir.rsplit("/", 1)[1]))
+        try:
+            made = False
+            if create:
+                try:
+                    os.mkdir(".lang", 0o2770, dir_fd=parent)
+                    made = True
+                except FileExistsError:
+                    pass
+            child = os.open(".lang", flags, dir_fd=parent)
+            if made:
+                os.fchmod(child, 0o2770)
+            elif create and stat.S_IMODE(os.fstat(child).st_mode) != 0o2770:
+                os.close(child)
+                raise ValueError("unsafe persona language directory")
+        finally:
+            os.close(parent)
+        old = _PERSONA_LANG_FDS.get(persona_dir)
+        if old is not None:
+            info, current = os.fstat(old), os.fstat(child)
+            if info.st_nlink and (info.st_dev, info.st_ino) == (current.st_dev, current.st_ino):
+                os.close(child)
+                return f"/proc/self/fd/{old}"
+            _retire_queue_fd(old)
+        _PERSONA_LANG_FDS[persona_dir] = child
+        return f"/proc/self/fd/{child}"
 
 
 def _persona_owner_for(path):
@@ -537,6 +581,8 @@ def _persona_path(persona_dir, instance_id):
 def _persona_open_regular(path):
     """Read a persona file, refusing to follow a symlink -- a persona file must
     be a regular file, never a pointer to something else."""
+    if RELAY_ROOT and "/proc/self/fd/" in path:
+        return _read_instance_file(path).decode("utf-8")
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(fd, "r", encoding="utf-8") as fh:
         return fh.read(_PERSONA_READ_CAP + 1)
@@ -552,18 +598,20 @@ def _persona_templates(persona_dir, language=None):
     return [os.path.join(persona_dir, name) for name in names]
 
 
-def _persona_read(persona_dir, instance_id, owner=("владелец", ""), language=None):
+def _persona_read(persona_dir, instance_id, owner=("владелец", ""), language=None, template_dir=None):
     """Return (text, source): source is 'instance', 'default', 'template' or
     'missing' -- the same lookup order and {{OWNER_*}} filling the watchers use,
     so a GET shows exactly what the model receives."""
+    template_root = template_dir if RELAY_ROOT else (template_dir or persona_dir)
+    templates = _persona_templates(template_root, language) if template_root else ()
     for path, source in (
         (_persona_path(persona_dir, instance_id), "instance"),
         (os.path.join(persona_dir, "default.md"), "default"),
-        *((template, "template") for template in _persona_templates(persona_dir, language)),
+        *((template, "template") for template in templates),
     ):
         try:
             text = _persona_open_regular(path)
-        except (OSError, UnicodeError):
+        except (OSError, UnicodeError, ValueError):
             continue
         if len(text) > _PERSONA_READ_CAP:
             continue
@@ -602,25 +650,31 @@ PERSONA_TIMEOUT_MARKER = {
 
 def _persona_meta_paths(persona_dir, instance_id):
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", instance_id or "default")
-    folder = os.path.join(persona_dir, ".lang")
+    folder = _persona_lang_dir(persona_dir)
     return folder, os.path.join(folder, safe + ".json"), os.path.join(folder, safe + ".source.md")
 
 
 def _persona_meta(persona_dir, instance_id):
-    _, meta_path, _ = _persona_meta_paths(persona_dir, instance_id)
     try:
-        with open(meta_path, encoding="utf-8") as handle:
-            meta = json.load(handle)
+        _, meta_path, _ = _persona_meta_paths(persona_dir, instance_id)
+        if RELAY_ROOT:
+            meta = json.loads(_persona_open_regular(meta_path))
+        else:
+            with open(meta_path, encoding="utf-8") as handle:
+                meta = json.load(handle)
     except (OSError, ValueError):
         return {}
     return meta if isinstance(meta, dict) else {}
 
 
 def _persona_write_private(path, text):
-    """Write a 0600 file atomically."""
+    """Write a persona file atomically with the layout's required mode."""
     tmp = f"{path}.tmp{uuid.uuid4().hex}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    mode = 0o660 if RELAY_ROOT else 0o600
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
     try:
+        if RELAY_ROOT:
+            os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
         os.replace(tmp, path)
@@ -635,8 +689,11 @@ def _persona_write_private(path, text):
 def _persona_remember(persona_dir, instance_id, language, source_text=None):
     """Record the instance file's language. With source_text (the owner just
     wrote it), that text becomes the original translations start from."""
+    if RELAY_ROOT:
+        _persona_lang_dir(persona_dir, create=True)
     folder, meta_path, source_path = _persona_meta_paths(persona_dir, instance_id)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    if not RELAY_ROOT:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
     meta = _persona_meta(persona_dir, instance_id)
     meta["language"] = language
     if source_text is not None:
@@ -647,7 +704,10 @@ def _persona_remember(persona_dir, instance_id, language, source_text=None):
 
 def _persona_forget(persona_dir, instance_id):
     """Drop the language record and the kept original."""
-    _, meta_path, source_path = _persona_meta_paths(persona_dir, instance_id)
+    try:
+        _, meta_path, source_path = _persona_meta_paths(persona_dir, instance_id)
+    except FileNotFoundError:
+        return
     for path in (meta_path, source_path):
         try:
             os.remove(path)
@@ -779,7 +839,7 @@ def _persona_set_language(path, instance_id, language, markers):
     """POST /persona_language: the response the module acts on."""
     if language not in PERSONA_LANGUAGES:
         return {"status": "error", "code": "bad_language", "message": "Неизвестный язык"}
-    persona_dir = _persona_dir_for(path)
+    persona_dir = _persona_dir_for(path, instance_id)
     if persona_dir is None:
         return {"status": "error", "code": "product_missing", "message": "Этот продукт не установлен на сервере"}
     with _PERSONA_JOBS_LOCK:
@@ -794,7 +854,8 @@ def _persona_set_language(path, instance_id, language, markers):
         # No own persona: the template of the request's language is used.
         _persona_forget(persona_dir, instance_id)
         return {"status": "ok", "action": "template"}
-    if _persona_is_shipped(persona_dir, text, _persona_owner_for(path)):
+    template_dir = _persona_template_dir_for(path, persona_dir)
+    if template_dir and _persona_is_shipped(template_dir, text, _persona_owner_for(path)):
         os.remove(target)
         _persona_forget(persona_dir, instance_id)
         return {"status": "ok", "action": "swapped"}
@@ -1441,11 +1502,12 @@ class Queue(BaseHTTPRequestHandler):
                 return
             # Replies carry a `code` the module shows in its own language;
             # `message` stays for older modules.
-            persona_dir = _persona_dir_for(self.path)
+            persona_dir = _persona_dir_for(self.path, instance_id)
             if persona_dir is None:
                 self._error(404, "Этот продукт не установлен на сервере")
                 return
-            os.makedirs(persona_dir, exist_ok=True)
+            if not RELAY_ROOT:
+                os.makedirs(persona_dir, exist_ok=True)
             target = _persona_path(persona_dir, instance_id)
             if body.get("reset"):
                 _persona_forget(persona_dir, instance_id)
@@ -1635,12 +1697,13 @@ class Queue(BaseHTTPRequestHandler):
             params = urllib.parse.parse_qs(qs)
             if not self._query_instance_is_current(params, instance_id):
                 return
-            persona_dir = _persona_dir_for(self.path)
+            persona_dir = _persona_dir_for(self.path, instance_id)
             if persona_dir is None:
                 self._error(404, "Этот продукт не установлен на сервере")
                 return
             text, source = _persona_read(
                 persona_dir, instance_id, _persona_owner_for(self.path), params.get("language", [""])[0],
+                _persona_template_dir_for(self.path, persona_dir),
             )
             self._json({"status": "ok", "persona": text, "source": source})
 

@@ -11,7 +11,7 @@ import sys
 ROOT = "/var/lib/telegram-ai/relay"
 CONF = "/etc/telegram-ai/tenants.conf"
 LEAVES = ("ask_queue", "ask_result", "tool_queue", "tool_result",
-          "tool_context", "xask_queue", "xask_result", "xask_reset")
+          "tool_context", "xask_queue", "xask_result", "xask_reset", "personas")
 INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 TENANT_RE = re.compile(r"^[0-9]{5,15}$")
 PREFIX_RE = re.compile(r"^[a-z][a-z0-9_-]{0,7}$")

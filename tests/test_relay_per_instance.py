@@ -4,13 +4,14 @@ import json
 import os
 import stat
 import threading
+import time
 from pathlib import Path
 
 import pytest
 
 
 LEAVES = ("ask_queue", "ask_result", "tool_queue", "tool_result",
-          "tool_context", "xask_queue", "xask_result", "xask_reset")
+          "tool_context", "xask_queue", "xask_result", "xask_reset", "personas")
 
 
 @pytest.fixture
@@ -26,6 +27,8 @@ def relay(monkeypatch, tmp_path):
     q.RELAY_OWNER_IDS = {"alpha": "1", "beta": "2"}
     yield q, root
     for fd in q._QUEUE_FDS.values():
+        q.os.close(fd)
+    for fd in q._PERSONA_LANG_FDS.values():
         q.os.close(fd)
     for fd, _ in q._RETIRED_QUEUE_FDS:
         q.os.close(fd)
@@ -57,6 +60,89 @@ def run_without_blocking(call):
     if error is not None:
         raise error
     return value
+
+
+def test_personas_are_scoped_and_use_product_templates(relay, tmp_path, monkeypatch):
+    q, root = relay
+    product = tmp_path / "product"
+    (product / "personas").mkdir(parents=True)
+    (product / "personas/default.md.example").write_text("Hello {{OWNER_NAME}}")
+    monkeypatch.setattr(q, "_persona_product", lambda path: {"path": str(product)})
+    monkeypatch.setenv("JARVIS_PERSONA_DIR", str(root / "beta/personas"))
+    get = handler(q, "alpha", "/persona?language=en")
+    get.do_GET()
+    assert get.reply[1]["persona"].startswith("Hello")
+    (root / "alpha/personas/default.md.example").write_text("Tenant template")
+    assert q._persona_read(q._persona_dir_for("/persona", "alpha"), "alpha")[1] == "missing"
+    (root / "alpha/personas/default.md.example").unlink()
+    write = handler(q, "alpha", "/persona", {"persona": "Alpha", "instance_id": "alpha", "language": "en"})
+    write.do_POST()
+    assert write.reply[1]["status"] == "ok"
+    assert (root / "alpha/personas/alpha.md").read_text() == "Alpha\n"
+    assert stat.S_IMODE((root / "alpha/personas/alpha.md").stat().st_mode) == 0o660
+    assert stat.S_IMODE((root / "alpha/personas/.lang").stat().st_mode) == 0o2770
+    assert stat.S_IMODE((root / "alpha/personas/.lang/alpha.json").stat().st_mode) == 0o660
+    assert not list((root / "beta/personas").iterdir())
+    other = handler(q, "beta", "/persona?language=en")
+    other.do_GET()
+    assert other.reply[1]["source"] == "template"
+
+
+def test_persona_special_files_and_linked_directory_are_refused(relay, tmp_path):
+    q, root = relay
+    (root / "alpha/personas/.lang").symlink_to(root / "beta/personas", target_is_directory=True)
+    with pytest.raises(OSError):
+        q._persona_remember(q._persona_dir_for("/persona", "alpha"), "alpha", "en", source_text="safe")
+    (root / "alpha/personas/.lang").unlink()
+    persona = root / "alpha/personas/alpha.md"
+    persona.symlink_to(root / "beta/personas/beta.md")
+    assert q._persona_read(q._persona_dir_for("/persona", "alpha"), "alpha")[1] == "missing"
+    persona.unlink()
+    os.mkfifo(persona)
+    assert run_without_blocking(lambda: q._persona_read(q._persona_dir_for("/persona", "alpha"), "alpha"))[1] == "missing"
+    persona.unlink()
+    with open(persona, "wb") as out:
+        out.truncate(q.MAX_QUEUE_FILE_BYTES + 1)
+    assert q._persona_read(q._persona_dir_for("/persona", "alpha"), "alpha")[1] == "missing"
+    persona.unlink()
+    (root / "alpha/personas").rmdir()
+    (root / "alpha/personas").symlink_to(root / "beta/personas", target_is_directory=True)
+    with pytest.raises(OSError):
+        q._persona_dir_for("/persona", "alpha")
+
+
+def test_translation_keeps_original_in_instance_lang(relay, tmp_path, monkeypatch):
+    q, root = relay
+    product = tmp_path / "product"
+    (product / "personas").mkdir(parents=True)
+    monkeypatch.setattr(q, "_persona_product", lambda path: {"path": str(product)})
+    original = "# Original\nA detailed persona for the owner.\n"
+    translated = "# Translated\nA detailed translated persona for the owner.\n"
+    (root / "alpha/personas/alpha.md").write_text(original)
+    assert q._persona_set_language("/persona", "alpha", "en", {})["action"] == "adopted"
+    def answer():
+        queue = root / "alpha/ask_queue"
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            for item in queue.glob("*.json"):
+                request = json.loads(item.read_text())
+                (root / "alpha/ask_result" / item.name).write_text(json.dumps({"done": True, "answer": translated}))
+                return
+            time.sleep(0.01)
+        raise AssertionError("translation request missing")
+    worker = threading.Thread(target=answer)
+    worker.start()
+    started = q._persona_set_language("/persona", "alpha", "ru", {})
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        result = q._persona_language_job("/persona", "alpha", started["job"])
+        if result["status"] != "translating":
+            break
+        time.sleep(0.01)
+    worker.join(timeout=3)
+    assert result == {"status": "ok", "action": "translated"}
+    assert (root / "alpha/personas/.lang/alpha.source.md").read_text() == original
+    assert not list((root / "beta/personas").iterdir())
 
 
 def test_requests_results_cancel_and_reset_stay_in_instance(relay):
