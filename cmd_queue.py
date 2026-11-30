@@ -1917,11 +1917,24 @@ def _write_private_mapping(path, entries):
     """
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, mode=0o700, exist_ok=True)
+    # An existing map keeps its group and group-read bit: the relay may run as
+    # a separate service account that can read but not write these files.
+    mode, group = 0o600, None
+    try:
+        existing = os.stat(path)
+        mode, group = stat.S_IMODE(existing.st_mode) & 0o640, existing.st_gid
+    except FileNotFoundError:
+        pass
     _atomic_json(path, entries)
-    os.chmod(path, 0o600)
+    os.chmod(path, mode | 0o600)
     if os.geteuid() == 0:
         owner = os.stat(directory)
         os.chown(path, owner.st_uid, owner.st_gid)
+    elif group is not None:
+        try:
+            os.chown(path, -1, group)
+        except PermissionError:
+            pass
 
 
 def _add_token(instance_id):

@@ -63,6 +63,19 @@ def test_explicit_directory_override_still_wins(monkeypatch, tmp_path):
     assert relay.ASK_QUEUE_DIR == str(tmp_path / "elsewhere")
 
 
+def test_rewriting_a_map_keeps_its_group_read_bit(monkeypatch, tmp_path):
+    relay = _load_relay(monkeypatch, tmp_path)
+    path = tmp_path / "config" / "map.json"
+    relay._write_private_mapping(str(path), {"a": 1})
+    assert _mode(path) == 0o600
+    os.chmod(path, 0o664)
+    relay._write_private_mapping(str(path), {"a": 2})
+    assert _mode(path) == 0o640
+    os.chmod(path, 0o660)
+    relay._write_private_mapping(str(path), {"a": 3})
+    assert _mode(path) == 0o640 and json.loads(path.read_text()) == {"a": 3}
+
+
 def test_cli_registers_an_instance_the_relay_user_can_read(monkeypatch, tmp_path, capsys):
     relay = _load_relay(monkeypatch, tmp_path)
     assert relay.main(["--set-owner", "mybot", "111"]) == 0
