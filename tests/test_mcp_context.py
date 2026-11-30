@@ -81,3 +81,27 @@ def test_mcp_uses_observed_chat_from_turn_context_with_env_fallback(monkeypatch,
     assert [json.loads(body)["chat_id"] for body in bodies] == ["99", "42"]
 
 
+def test_photo_tools_register_outgoing_artifact_before_queue(monkeypatch, tmp_path):
+    module = load_mcp(monkeypatch, tmp_path)
+    requests = []
+
+    class Response:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def read(self):
+            return b"{}"
+
+    monkeypatch.setattr(module, "POLL_TIMEOUT_S", 0)
+    monkeypatch.setattr(module.urllib.request, "urlopen", lambda request, **_: requests.append(request) or Response())
+    module.set_chat_photo("project", "/out/photo.jpg")
+    module.send_photo("project", "/out/photo.jpg", "caption")
+
+    assert [request.full_url.rsplit("/", 1)[-1] for request in requests] == [
+        "artifact", "tool_call", "artifact", "tool_call",
+    ]
+    assert [json.loads(request.data)["tool"] for request in (requests[1], requests[3])] == [
+        "set_chat_photo", "send_photo",
+    ]
+

@@ -74,15 +74,15 @@ def _install_import_stubs():
     herokutl.errors = module("herokutl.errors")
 
     for name in (
-        "ToggleForumRequest", "InviteToChannelRequest", "GetParticipantRequest",
+        "ToggleForumRequest", "InviteToChannelRequest", "GetParticipantRequest", "EditPhotoRequest",
     ):
         setattr(herokutl.tl.functions.channels, name, type(name, (), {}))
-    for name in ("ExportChatInviteRequest", "EditForumTopicRequest"):
+    for name in ("ExportChatInviteRequest", "EditForumTopicRequest", "EditChatPhotoRequest"):
         setattr(herokutl.tl.functions.messages, name, type(name, (), {}))
     for name in ("AddContactRequest", "DeleteContactsRequest", "BlockRequest", "UnblockRequest"):
         setattr(herokutl.tl.functions.contacts, name, type(name, (), {}))
     for name in (
-        "MessageEntityUrl", "MessageEntityTextUrl", "Channel",
+        "MessageEntityUrl", "MessageEntityTextUrl", "Channel", "Chat", "InputChatUploadedPhoto",
         "ChannelParticipantsAdmins", "UpdateEditMessage",
         "UpdateEditChannelMessage",
     ):

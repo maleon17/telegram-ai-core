@@ -33,6 +33,8 @@ This repository holds what both userbot products share, so that either one can b
 
 The backend never owns the Telegram account. A Telegram action is queued back to the module that holds the live session, and the agent sees the real result before it can claim the action happened.
 
+Owner requests can also manage an existing group or channel through `telegram-actions`: `set_chat_photo`, `edit_message`, `pin_message`, `unpin_message`, `delete_chat_messages` (at most 20 IDs in an explicit group or channel), and `send_photo` with a caption. Chats must be named explicitly by ID, @username, or an unambiguous exact name. Images use the same outgoing-file relay as `send_file`. These actions are unavailable to triggers and other requesters; `delete_messages` still acts only in the current chat.
+
 ## The component registry
 
 `~/.config/telegram-ai/registry.json` (override the directory with `TELEGRAM_AI_CONFIG_DIR`):

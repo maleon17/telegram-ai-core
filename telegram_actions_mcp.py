@@ -168,7 +168,7 @@ def _call_tool(tool: str, args: dict, timeout_s: "float | None" = None) -> str:
         "expires_at": deadline,
     }).encode()
     try:
-        if tool == "send_file":
+        if tool in ("send_file", "set_chat_photo", "send_photo"):
             artifact = json.dumps({"instance_id": INSTANCE_ID, "path": args.get("path", "")}).encode()
             urllib.request.urlopen(urllib.request.Request(
                 f"{CMDQ}/artifact", data=artifact, headers=_relay_headers("application/json"), method="POST",
@@ -287,6 +287,50 @@ def send_file(path: str, target: str = "") -> str:
     группы/'chat_id/topic_id'; пусто = отправить в ТЕКУЩИЙ чат, из которого
     задали вопрос."""
     return _call_tool("send_file", {"path": path, "target": target})
+
+
+@mcp.tool()
+def set_chat_photo(chat: str, path: str) -> str:
+    """Set a group or channel photo from an outgoing file. Owner request only.
+    chat is an explicit id, @username, or unambiguous exact title; path uses
+    the same outgoing-file relay as send_file. Private dialogs are refused."""
+    return _call_tool("set_chat_photo", {"chat": chat, "path": path})
+
+
+@mcp.tool()
+def edit_message(chat: str, message_id: int, text: str) -> str:
+    """Edit a message sent by this account (or an administered channel).
+    The explicit chat must be an id, @username, or unambiguous exact name.
+    Text is sent literally, without markup. Owner request only."""
+    return _call_tool("edit_message", {"chat": chat, "message_id": message_id, "text": text})
+
+
+@mcp.tool()
+def pin_message(chat: str, message_id: int, notify: bool = False) -> str:
+    """Pin one message in an explicit chat; notify controls notifications.
+    Owner request only."""
+    return _call_tool("pin_message", {"chat": chat, "message_id": message_id, "notify": notify})
+
+
+@mcp.tool()
+def unpin_message(chat: str, message_id: int) -> str:
+    """Unpin one message in an explicit chat. Owner request only."""
+    return _call_tool("unpin_message", {"chat": chat, "message_id": message_id})
+
+
+@mcp.tool()
+def delete_chat_messages(chat: str, ids: list[int]) -> str:
+    """Delete up to 20 message ids from an explicit GROUP OR CHANNEL only.
+    Private dialogs are refused. Does not use the current-chat delete_messages.
+    Owner request only."""
+    return _call_tool("delete_chat_messages", {"chat": chat, "ids": ids})
+
+
+@mcp.tool()
+def send_photo(chat: str, path: str, caption: str = "") -> str:
+    """Send an outgoing image as a photo with a literal caption to an
+    explicit id, @username, or unambiguous exact chat name. Owner request only."""
+    return _call_tool("send_photo", {"chat": chat, "path": path, "caption": caption})
 
 
 @mcp.tool()
