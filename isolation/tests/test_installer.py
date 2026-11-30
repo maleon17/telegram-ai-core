@@ -75,6 +75,7 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("/usr/local/sbin/tenant-provision unlock *",
                       (self.stage / "etc/sudoers.d/92-tenant-provision").read_text())
         self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai/relay").stat().st_mode), 0o751)
+        self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai").stat().st_mode), 0o711)
         self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai/relay/_state").stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai/relay/_config").stat().st_mode), 0o700)
         for name in ("account-limits", "list-sessions", "session-title"):
@@ -94,6 +95,35 @@ class InstallerTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("DIFF /usr/local/sbin/tenant-run", result.stdout)
         self.assertEqual((self.stage / "usr/local/sbin/tenant-run").read_text(), "changed\n")
+
+    def test_relay_service_user_and_parent_mode(self):
+        service_user = pwd.getpwuid(os.getuid()).pw_name
+        options = ("--relay-service-user", service_user)
+        result = self.run_installer(*options, "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"PLAN relay _state/_config owner {service_user}:telegram-relay", result.stdout)
+        self.assertIn(f"PLAN add {service_user} to telegram-relay", result.stdout)
+        self.assertFalse(self.stage.exists())
+        result = self.run_installer(*options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        conf = self.stage / "etc/telegram-ai/tenants.conf"
+        self.assertIn(f"RELAY_SERVICE_USER={service_user}\n", conf.read_text())
+        self.assertEqual(self.run_installer(*options, "--check").returncode, 0)
+        parent = self.stage / "var/lib/telegram-ai"
+        parent.chmod(0o700)
+        result = self.run_installer(*options, "--check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("DIFF /var/lib/telegram-ai mode 0711", result.stdout)
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+        self.assertEqual(self.run_installer(*options).returncode, 0)
+        self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o711)
+        for bad in ("Bad!", "a" * 33):
+            result = self.run_installer("--relay-service-user", bad)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("invalid relay service user", result.stderr)
+        result = self.run_installer("--relay-service-user", "nonexistent_relay_user_123")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not exist", result.stderr)
 
     def test_required_user_and_unsafe_config(self):
         result = subprocess.run([str(INSTALL), "--destdir", str(self.stage)], text=True, capture_output=True)

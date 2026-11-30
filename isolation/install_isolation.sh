@@ -6,15 +6,17 @@ SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 note() { printf '%s\n' "$*"; }
 bridge_user= bridge_group= tenants_root=/srv/ai-tenants claude_bridge= codex_bot= relay_source=
+relay_service_user=telegram-relay
 image_size=20G disk_quota_gb=4 inodes=1000000 memory_max=3G tenants_memory_max=7G
 hidepid=0 install_clis=0 no_packages=0 dry_run=0 check=0 yes=0 destdir= admin_ids=
 
 while (($#)); do
     case "$1" in
-        --bridge-user|--bridge-group|--tenants-root|--claude-bridge|--codex-bot|--relay-source|--image-size|--disk-quota-gb|--inodes|--memory-max|--tenants-memory-max|--admin-ids|--destdir)
+        --bridge-user|--bridge-group|--relay-service-user|--tenants-root|--claude-bridge|--codex-bot|--relay-source|--image-size|--disk-quota-gb|--inodes|--memory-max|--tenants-memory-max|--admin-ids|--destdir)
             (($# >= 2)) || die "$1 requires an argument"
             case "$1" in
                 --bridge-user) bridge_user=$2;; --bridge-group) bridge_group=$2;;
+                --relay-service-user) relay_service_user=$2;;
                 --tenants-root) tenants_root=$2;; --claude-bridge) claude_bridge=$2;;
                 --codex-bot) codex_bot=$2;; --image-size) image_size=$2;;
                 --relay-source) relay_source=$2;;
@@ -36,6 +38,7 @@ done
 
 [[ -n $bridge_user ]] || die '--bridge-user is required'
 [[ $bridge_user =~ ^[a-z_][a-z0-9_-]*$ ]] || die 'invalid bridge user'
+[[ $relay_service_user =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die 'invalid relay service user'
 [[ -z $bridge_group || $bridge_group =~ ^[a-z_][a-z0-9_-]*$ ]] || die 'invalid bridge group'
 [[ $image_size == 20G || $image_size == none ]] || die '--image-size must be 20G or none'
 [[ $disk_quota_gb =~ ^[0-9]+$ && $disk_quota_gb -gt 0 ]] || die 'invalid disk quota'
@@ -57,6 +60,21 @@ if [[ -z $bridge_group ]]; then
 fi
 [[ $bridge_group != aitenants ]] || die 'bridge group must differ from tenant group'
 case "$bridge_group" in root|sudo|adm|docker|lxd|shadow|disk|wheel|admin|kvm|libvirt) die 'bridge group must be nonprivileged';; esac
+if [[ $relay_service_user != telegram-relay ]]; then
+    relay_uid="$(id -u "$relay_service_user" 2>/dev/null)" || die "relay service user $relay_service_user does not exist"
+    relay_primary_group="$(id -gn "$relay_service_user")"
+    [[ $relay_uid -gt 0 ]] || die 'relay service user must have a nonzero uid'
+    case "$relay_primary_group" in root|sudo|adm|docker|lxd|shadow|disk|wheel|admin|kvm|libvirt) die 'relay service user has a privileged primary group';; esac
+    relay_uid_min=20000 relay_uid_max=29999
+    existing_conf="${destdir}/etc/telegram-ai/tenants.conf"
+    [[ ! -L $existing_conf ]] || die "unsafe tenants.conf: $existing_conf"
+    if [[ -f $existing_conf ]]; then
+        relay_uid_min="$(sed -n -E 's/^[[:space:]]*UID_MIN[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' "$existing_conf" | tail -n 1)"
+        relay_uid_max="$(sed -n -E 's/^[[:space:]]*UID_MAX[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/\1/p' "$existing_conf" | tail -n 1)"
+        [[ $relay_uid_min =~ ^[0-9]+$ && $relay_uid_max =~ ^[0-9]+$ ]] || die 'invalid configured tenant uid range'
+    fi
+    [[ $relay_uid -lt $((10#$relay_uid_min)) || $relay_uid -gt $((10#$relay_uid_max)) ]] || die 'relay service uid is inside tenant range'
+fi
 if [[ $image_size == none ]]; then require_mount=0; quota_kb=0; else require_mount=1; quota_kb=$((disk_quota_gb * 1024 * 1024)); fi
 [[ $quota_kb -lt 2147483647 ]] || die 'disk quota is too large'
 
@@ -69,6 +87,7 @@ target() { printf '%s%s' "$destdir" "$1"; }
 render() {
     local src=$1
     sed -e "s|@BRIDGE_USER@|$bridge_user|g" -e "s|@BRIDGE_GROUP@|$bridge_group|g" \
+        -e "s|@RELAY_SERVICE_USER@|$relay_service_user|g" \
         -e "s|@TENANTS_ROOT@|$tenants_root|g" -e "s|@REQUIRE_MOUNT@|$require_mount|g" \
         -e "s|@DISK_QUOTA_KB@|$quota_kb|g" -e "s|@DISK_INODES@|$inodes|g" \
         -e "s|@MEMORY_MAX@|$memory_max|g" -e "s|@TENANTS_MEMORY_MAX@|$tenants_memory_max|g" \
@@ -119,13 +138,13 @@ config_file() {
             if ! grep -Eq "^[[:space:]]*$key[[:space:]]*=" "$dst"; then
                 if ((check)); then note "DIFF /etc/telegram-ai/tenants.conf (missing $key)"; differences=1
                 elif ((dry_run)); then note "PLAN append $key to tenants.conf"
-                else render_line="$(printf '%s\n' "$line" | sed -e "s|@BRIDGE_USER@|$bridge_user|g" -e "s|@BRIDGE_GROUP@|$bridge_group|g" -e "s|@TENANTS_ROOT@|$tenants_root|g" -e "s|@REQUIRE_MOUNT@|$require_mount|g" -e "s|@DISK_QUOTA_KB@|$quota_kb|g" -e "s|@DISK_INODES@|$inodes|g" -e "s|@MEMORY_MAX@|$memory_max|g" -e "s|@ADMIN_IDS@|$admin_ids|g")"; printf '%s\n' "$render_line" >> "$tmp"; fi
+                else render_line="$(printf '%s\n' "$line" | sed -e "s|@BRIDGE_USER@|$bridge_user|g" -e "s|@BRIDGE_GROUP@|$bridge_group|g" -e "s|@RELAY_SERVICE_USER@|$relay_service_user|g" -e "s|@TENANTS_ROOT@|$tenants_root|g" -e "s|@REQUIRE_MOUNT@|$require_mount|g" -e "s|@DISK_QUOTA_KB@|$quota_kb|g" -e "s|@DISK_INODES@|$inodes|g" -e "s|@MEMORY_MAX@|$memory_max|g" -e "s|@ADMIN_IDS@|$admin_ids|g")"; printf '%s\n' "$render_line" >> "$tmp"; fi
             else
-                desired="$(printf '%s\n' "$line" | sed -e "s|@BRIDGE_USER@|$bridge_user|g" -e "s|@BRIDGE_GROUP@|$bridge_group|g" -e "s|@TENANTS_ROOT@|$tenants_root|g" -e "s|@REQUIRE_MOUNT@|$require_mount|g" -e "s|@DISK_QUOTA_KB@|$quota_kb|g" -e "s|@DISK_INODES@|$inodes|g" -e "s|@MEMORY_MAX@|$memory_max|g" -e "s|@ADMIN_IDS@|$admin_ids|g")"
+                desired="$(printf '%s\n' "$line" | sed -e "s|@BRIDGE_USER@|$bridge_user|g" -e "s|@BRIDGE_GROUP@|$bridge_group|g" -e "s|@RELAY_SERVICE_USER@|$relay_service_user|g" -e "s|@TENANTS_ROOT@|$tenants_root|g" -e "s|@REQUIRE_MOUNT@|$require_mount|g" -e "s|@DISK_QUOTA_KB@|$quota_kb|g" -e "s|@DISK_INODES@|$inodes|g" -e "s|@MEMORY_MAX@|$memory_max|g" -e "s|@ADMIN_IDS@|$admin_ids|g")"
                 actual="$(sed -n -E "s/^[[:space:]]*$key[[:space:]]*=[[:space:]]*//p" "$dst" | tail -n 1)"
                 if [[ $actual != "${desired#*=}" ]]; then
                     case $key in
-                        TENANTS_ROOT|TENANT_GROUP|BRIDGE_USER|BRIDGE_GROUP|REQUIRE_MOUNT|DISK_QUOTA_KB|DISK_INODES|MEMORY_MAX)
+                        TENANTS_ROOT|TENANT_GROUP|BRIDGE_USER|BRIDGE_GROUP|RELAY_SERVICE_USER|REQUIRE_MOUNT|DISK_QUOTA_KB|DISK_INODES|MEMORY_MAX)
                             if ((check)); then note "DIFF tenants.conf: $key"; differences=1
                             elif ((dry_run)); then note "PLAN conflict in tenants.conf: $key"
                             else die "existing tenants.conf differs for $key; edit it manually or use matching options"; fi;;
@@ -188,22 +207,28 @@ if [[ -z $destdir && $check -eq 0 && $dry_run -eq 0 ]]; then
     fi
     getent group aitenants >/dev/null || groupadd --system aitenants
     getent group telegram-relay >/dev/null || groupadd --system telegram-relay
-    if ! id telegram-relay >/dev/null 2>&1; then
-        useradd --system --gid telegram-relay --home-dir /var/lib/telegram-ai/relay \
-            --no-create-home --shell /usr/sbin/nologin telegram-relay
+    if [[ $relay_service_user == telegram-relay ]]; then
+        if ! id telegram-relay >/dev/null 2>&1; then
+            useradd --system --gid telegram-relay --home-dir /var/lib/telegram-ai/relay \
+                --no-create-home --shell /usr/sbin/nologin telegram-relay
+        fi
+        [[ $(id -g telegram-relay) == $(getent group telegram-relay | cut -d: -f3) ]] || die 'telegram-relay user has an unexpected primary group'
+        [[ $(id -u telegram-relay) -gt 0 && $(id -nG telegram-relay) == telegram-relay ]] || die 'telegram-relay user has privileged or unexpected groups'
+    elif [[ " $(id -nG "$relay_service_user") " != *' telegram-relay '* ]]; then
+        usermod -aG telegram-relay "$relay_service_user"
     fi
-    [[ $(id -g telegram-relay) == $(getent group telegram-relay | cut -d: -f3) ]] || die 'telegram-relay user has an unexpected primary group'
-    [[ $(id -u telegram-relay) -gt 0 && $(id -nG telegram-relay) == telegram-relay ]] || die 'telegram-relay user has privileged or unexpected groups'
     # administrator tenants live in their own group, which the network rules do not cover
     if [[ -n $admin_ids ]]; then getent group aitenants-admin >/dev/null || groupadd --system aitenants-admin; fi
 fi
 
 if (( ! check && ! dry_run )); then
-    for directory in "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target "$tenants_root")" "$(target /var/backups/ai-tenants/daily)" "$(target /var/backups/ai-tenants/deleted)"; do
+    for directory in "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target "$tenants_root")" "$(target /var/backups/ai-tenants/daily)" "$(target /var/backups/ai-tenants/deleted)"; do
         [[ ! -L $directory ]] || die "unsafe symlink: $directory"
     done
     mkdir -p "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target "$tenants_root")" "$(target /var/backups/ai-tenants/daily)" "$(target /var/backups/ai-tenants/deleted)"
     chmod 0700 "$(target /etc/telegram-ai)" "$(target /var/lib/telegram-ai/tenants)" "$(target /var/backups/ai-tenants/daily)" "$(target /var/backups/ai-tenants/deleted)"
+    chmod 0711 "$(target /var/lib/telegram-ai)"
+    chmod g-s "$(target /var/lib/telegram-ai)"
     chmod 0711 "$(target "$tenants_root")"
     for directory in "$(target /var/lib/telegram-ai/relay)" "$(target /var/lib/telegram-ai/relay/_state)" "$(target /var/lib/telegram-ai/relay/_config)"; do
         [[ ! -L $directory ]] || die "unsafe symlink: $directory"
@@ -214,10 +239,34 @@ if (( ! check && ! dry_run )); then
     chmod g-s "$(target /var/lib/telegram-ai/relay)" "$(target /var/lib/telegram-ai/relay/_state)" "$(target /var/lib/telegram-ai/relay/_config)"
     if [[ -z $destdir ]]; then
         chown root:telegram-relay /var/lib/telegram-ai/relay
-        chown telegram-relay:telegram-relay /var/lib/telegram-ai/relay/_state /var/lib/telegram-ai/relay/_config
+        chown "$relay_service_user":telegram-relay /var/lib/telegram-ai/relay/_state /var/lib/telegram-ai/relay/_config
     fi
 fi
 config_file
+if ((check)); then
+    parent="$(target /var/lib/telegram-ai)"
+    if [[ -d $parent && ! -L $parent && $(stat -c %a "$parent") == 711 ]]; then
+        note 'OK /var/lib/telegram-ai mode 0711'
+    else
+        note 'DIFF /var/lib/telegram-ai mode 0711'; differences=1
+    fi
+    if [[ -z $destdir ]]; then
+        for name in _state _config; do
+            path="/var/lib/telegram-ai/relay/$name"
+            if [[ -d $path && ! -L $path && $(stat -c %U:%G "$path") == "$relay_service_user:telegram-relay" ]]; then
+                note "OK $path owner"
+            else
+                note "DIFF $path owner"; differences=1
+            fi
+        done
+    fi
+elif ((dry_run)); then
+    note 'PLAN /var/lib/telegram-ai mode 0711'
+    note "PLAN relay _state/_config owner $relay_service_user:telegram-relay"
+    if [[ $relay_service_user != telegram-relay ]]; then
+        note "PLAN add $relay_service_user to telegram-relay if needed"
+    fi
+fi
 if [[ -z $destdir && $check -eq 0 && $dry_run -eq 0 && $image_size != none ]]; then
     image=/var/lib/telegram-ai/tenants.img
     if [[ ! -e $image ]]; then
@@ -350,7 +399,16 @@ if [[ -z $destdir && $check -eq 0 && $dry_run -eq 0 ]]; then
 fi
 if ((check)) && [[ -z $destdir ]]; then
     if getent group aitenants >/dev/null; then note 'OK group aitenants'; else note 'DIFF group aitenants missing'; differences=1; fi
-    if getent group telegram-relay >/dev/null && id telegram-relay >/dev/null 2>&1; then note 'OK relay account'; else note 'DIFF relay account missing'; differences=1; fi
+    if [[ $relay_service_user == telegram-relay ]]; then
+        if getent group telegram-relay >/dev/null && id telegram-relay >/dev/null 2>&1 \
+            && [[ $(id -g telegram-relay) == $(getent group telegram-relay | cut -d: -f3) && $(id -nG telegram-relay) == telegram-relay ]]; then
+            note 'OK relay account'
+        else note 'DIFF relay account missing or unexpected groups'; differences=1; fi
+    elif getent group telegram-relay >/dev/null && [[ " $(id -nG "$relay_service_user") " == *' telegram-relay '* ]]; then
+        note "OK relay service user $relay_service_user in telegram-relay"
+    else
+        note "DIFF relay service user $relay_service_user missing telegram-relay group"; differences=1
+    fi
     if [[ $image_size != none ]]; then
         if [[ -f /var/lib/telegram-ai/tenants.img ]] && mountpoint -q "$tenants_root"; then note 'OK tenant image mounted'
         else note 'DIFF tenant image or mount missing'; differences=1; fi

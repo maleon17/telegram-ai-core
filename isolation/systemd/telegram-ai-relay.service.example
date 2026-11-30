@@ -4,14 +4,18 @@ After=network.target
 
 [Service]
 Type=simple
-User=telegram-relay
+# For bridge delegation, set User= to the bridge service user and pass the
+# same name as --relay-service-user to the isolation installer.
+User=mishin
 Group=telegram-relay
+# Add SupplementaryGroups= here if the bridge needs other non-primary groups.
 UMask=0007
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=no
 ReadWritePaths=/var/lib/telegram-ai/relay
+# When delegating, add the bridge queue directory to ReadWritePaths as well.
 Environment=JARVIS_RELAY_ROOT=/var/lib/telegram-ai/relay
 Environment=TELEGRAM_AI_CONFIG_DIR=/var/lib/telegram-ai/relay/_config
 ExecStart=/opt/telegram-ai/relay/.venv/bin/python /opt/telegram-ai/relay/cmd_queue.py

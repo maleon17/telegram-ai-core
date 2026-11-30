@@ -15,6 +15,7 @@ LEAVES = ("ask_queue", "ask_result", "tool_queue", "tool_result",
 INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 TENANT_RE = re.compile(r"^[0-9]{5,15}$")
 PREFIX_RE = re.compile(r"^[a-z][a-z0-9_-]{0,7}$")
+SERVICE_USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 FORBIDDEN_GROUPS = {"root", "sudo", "adm", "docker", "lxd", "shadow", "disk",
                     "wheel", "admin", "kvm", "libvirt"}
 FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -26,7 +27,7 @@ def fail(message):
 
 def config():
     values = {"USER_PREFIX": "t", "UID_MIN": "20000", "UID_MAX": "29999",
-              "TENANTS_ROOT": "/srv/ai-tenants"}
+              "TENANTS_ROOT": "/srv/ai-tenants", "RELAY_SERVICE_USER": "telegram-relay"}
     st = os.lstat(CONF)
     if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
         fail("unsafe tenants.conf")
@@ -39,6 +40,8 @@ def config():
                     values[key.strip()] = value.strip().strip('"\'')
     if not PREFIX_RE.fullmatch(values["USER_PREFIX"]):
         fail("invalid USER_PREFIX")
+    if not SERVICE_USER_RE.fullmatch(values["RELAY_SERVICE_USER"]):
+        fail("invalid RELAY_SERVICE_USER")
     try:
         low, high = int(values["UID_MIN"]), int(values["UID_MAX"])
     except ValueError:
@@ -80,16 +83,33 @@ def checked_dir(parent_fd, name, uid, gid, mode):
     return fd
 
 
-def root_fd():
+def root_fd(values=None):
+    if values is None:
+        values = config()
     relay = grp.getgrnam("telegram-relay")
+    service_name = values.get("RELAY_SERVICE_USER", "telegram-relay")
+    if not SERVICE_USER_RE.fullmatch(service_name):
+        fail("invalid RELAY_SERVICE_USER")
+    try:
+        service = pwd.getpwnam(service_name)
+        primary_group = grp.getgrgid(service.pw_gid).gr_name
+    except KeyError:
+        fail("relay service user or primary group does not exist")
+    low, high = values["_uid_range"]
+    if service.pw_uid <= 0 or low <= service.pw_uid <= high:
+        fail("relay service uid is privileged or inside tenant range")
+    if primary_group in FORBIDDEN_GROUPS:
+        fail("relay service user has a privileged primary group")
+    if service_name == "telegram-relay":
+        if service.pw_gid != relay.gr_gid or set(os.getgrouplist(service_name, service.pw_gid)) != {relay.gr_gid}:
+            fail("telegram-relay user has unexpected groups")
     fd = os.open(ROOT, FLAGS)
     try:
         st = os.fstat(fd)
         if (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (0, relay.gr_gid, 0o751):
             fail("unsafe relay root")
-        relay_uid = pwd.getpwnam("telegram-relay").pw_uid
         for name in ("_state", "_config"):
-            os.close(checked_dir(fd, name, relay_uid, relay.gr_gid, 0o700))
+            os.close(checked_dir(fd, name, service.pw_uid, relay.gr_gid, 0o700))
     except BaseException:
         os.close(fd)
         raise
@@ -119,7 +139,7 @@ def run(action, instance, tenant_id=None):
     values = config()
     if action == "ensure":
         account = tenant_account(tenant_id, values)
-    root, gid = root_fd()
+    root, gid = root_fd(values)
     try:
         if action == "ensure":
             # Root 0751 gives tenants search-only access by known name.

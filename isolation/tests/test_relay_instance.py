@@ -15,7 +15,9 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 helper = importlib.util.module_from_spec(spec)
 loader.exec_module(helper)
 REAL_ROOT_FD = helper.root_fd
+REAL_CONFIG = helper.config
 REAL_FSTAT = os.fstat
+REAL_LSTAT = os.lstat
 
 
 class RelayInstanceTests(unittest.TestCase):
@@ -36,7 +38,7 @@ class RelayInstanceTests(unittest.TestCase):
         mock.patch.object(helper.os, "getgrouplist", return_value=[self.gid]).start()
         mock.patch.object(helper.grp, "getgrgid", return_value=mock.Mock(gr_name="aitenants")).start()
         self.acl = mock.patch.object(helper.subprocess, "run", return_value=mock.Mock(returncode=0)).start()
-        mock.patch.object(helper, "root_fd", side_effect=lambda: (os.open(self.root, helper.FLAGS), self.gid)).start()
+        mock.patch.object(helper, "root_fd", side_effect=lambda values=None: (os.open(self.root, helper.FLAGS), self.gid)).start()
         mock.patch.object(helper.os, "fchown", return_value=None).start()
 
     def test_ensure_status_idempotence_and_empty_remove(self):
@@ -81,6 +83,60 @@ class RelayInstanceTests(unittest.TestCase):
         with mock.patch.object(helper.grp, "getgrgid", return_value=mock.Mock(gr_name="sudo")):
             with self.assertRaisesRegex(ValueError, "privileged group"):
                 helper.run("ensure", "worker", "12345")
+        with mock.patch.object(helper.grp, "getgrgid", return_value=mock.Mock(gr_name="telegram-relay")):
+            with self.assertRaisesRegex(ValueError, "privileged group"):
+                helper.run("ensure", "worker", "12345")
+
+    def test_service_user_config_and_rejections(self):
+        conf = self.root.parent / "tenants.conf"
+        conf.write_text("RELAY_SERVICE_USER=mishin\n")
+        def root_owned_lstat(path):
+            st = REAL_LSTAT(path)
+            if path == str(conf):
+                return mock.Mock(st_uid=0, st_mode=st.st_mode)
+            return st
+        with mock.patch.object(helper, "config", side_effect=REAL_CONFIG), \
+             mock.patch.object(helper, "CONF", str(conf)), \
+             mock.patch.object(helper.os, "lstat", side_effect=root_owned_lstat):
+            self.assertEqual(helper.config()["RELAY_SERVICE_USER"], "mishin")
+            conf.write_text("RELAY_SERVICE_USER=Bad!\n")
+            with self.assertRaisesRegex(ValueError, "invalid RELAY_SERVICE_USER"):
+                helper.config()
+            conf.write_text("# default service user\n")
+            self.assertEqual(helper.config()["RELAY_SERVICE_USER"], "telegram-relay")
+
+    def test_custom_service_user_owns_private_directories(self):
+        for name in ("_state", "_config"):
+            (self.root / name).mkdir(mode=0o700)
+            (self.root / name).chmod(0o700)
+            (self.root / name).chmod((self.root / name).stat().st_mode & ~stat.S_ISGID)
+        self.root.chmod(0o751)
+        service = mock.Mock(pw_uid=60000, pw_gid=self.gid)
+        values = {"RELAY_SERVICE_USER": "mishin", "_uid_range": (20000, 29999)}
+        def owned_stat(fd):
+            st = REAL_FSTAT(fd)
+            path = os.readlink(f"/proc/self/fd/{fd}")
+            owner = 0 if path == str(self.root) else service.pw_uid
+            return mock.Mock(st_uid=owner, st_gid=self.gid, st_mode=st.st_mode)
+        with mock.patch.object(helper, "root_fd", side_effect=REAL_ROOT_FD), \
+             mock.patch.object(helper.grp, "getgrnam", return_value=mock.Mock(gr_gid=self.gid)), \
+             mock.patch.object(helper.grp, "getgrgid", return_value=mock.Mock(gr_name="mishin")), \
+             mock.patch.object(helper.pwd, "getpwnam", return_value=service) as lookup, \
+             mock.patch.object(helper.os, "fstat", side_effect=owned_stat):
+            fd, gid = helper.root_fd(values)
+            self.assertEqual(gid, self.gid)
+            self.assertEqual(lookup.call_args.args[0], "mishin")
+            os.close(fd)
+            lookup.side_effect = KeyError
+            with self.assertRaisesRegex(ValueError, "does not exist"):
+                helper.root_fd(values)
+            lookup.side_effect = None
+            service.pw_uid = 25000
+            with self.assertRaisesRegex(ValueError, "inside tenant range"):
+                helper.root_fd(values)
+            service.pw_uid = 60000
+            with self.assertRaisesRegex(ValueError, "invalid RELAY_SERVICE_USER"):
+                helper.root_fd({**values, "RELAY_SERVICE_USER": "Bad!"})
 
     def test_root_mode_and_private_directories(self):
         for name in ("_state", "_config"):
@@ -94,8 +150,13 @@ class RelayInstanceTests(unittest.TestCase):
                 return mock.Mock(st_uid=0, st_gid=self.gid, st_mode=info.st_mode)
             return info
 
+        service = mock.Mock(pw_uid=os.getuid(), pw_gid=self.gid)
+        service_config = {"RELAY_SERVICE_USER": "telegram-relay", "_uid_range": (20000, 29999)}
         with mock.patch.object(helper, "root_fd", side_effect=REAL_ROOT_FD), \
+             mock.patch.object(helper, "config", return_value=service_config), \
              mock.patch.object(helper.grp, "getgrnam", return_value=mock.Mock(gr_gid=self.gid)), \
+             mock.patch.object(helper.grp, "getgrgid", return_value=mock.Mock(gr_name="telegram-relay")), \
+             mock.patch.object(helper.pwd, "getpwnam", return_value=service), \
              mock.patch.object(helper.os, "fstat", side_effect=root_owned_stat):
             self.root.chmod(0o751)
             fd, gid = helper.root_fd()
