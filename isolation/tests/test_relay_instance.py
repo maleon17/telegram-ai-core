@@ -68,7 +68,7 @@ class RelayInstanceTests(unittest.TestCase):
             helper.run("status", "worker")
 
     def test_invalid_instance_and_tenant_identity_refused(self):
-        for instance in ("../x", "x/y", "_state"):
+        for instance in ("../x", "x/y", "_state", "_config", "_bridge"):
             with self.assertRaises(ValueError):
                 helper.run("ensure", instance, "12345")
         with self.assertRaises(ValueError):
@@ -86,6 +86,41 @@ class RelayInstanceTests(unittest.TestCase):
         with mock.patch.object(helper.grp, "getgrgid", return_value=mock.Mock(gr_name="telegram-relay")):
             with self.assertRaisesRegex(ValueError, "privileged group"):
                 helper.run("ensure", "worker", "12345")
+
+    def test_ensure_bridge_idempotent_modes_and_unsafe_directories(self):
+        helper.config.return_value["RELAY_SERVICE_USER"] = "relay-worker"
+        helper.main(["relay-instance", "ensure-bridge"])
+        helper.pwd.getpwnam.assert_called_with("relay-worker")
+        helper.ensure_bridge()
+        for name in ("claude", "codex"):
+            for path in (self.root / "_bridge" / name,
+                         *(self.root / "_bridge" / name / leaf for leaf in helper.BRIDGE_LEAVES)):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o2770)
+                self.assertEqual(path.stat().st_uid, os.getuid())
+                self.assertEqual(path.stat().st_gid, self.gid)
+        self.assertEqual(stat.S_IMODE((self.root / "_bridge").stat().st_mode), 0o2770)
+
+        leaf = self.root / "_bridge/claude/final"
+        leaf.chmod(0o770)
+        with self.assertRaisesRegex(ValueError, "unsafe directory"):
+            helper.ensure_bridge()
+        leaf.chmod(0o2770)
+        leaf.rmdir()
+        leaf.symlink_to(self.root / "_bridge/codex/final")
+        with self.assertRaises(OSError):
+            helper.ensure_bridge()
+        leaf.unlink()
+        leaf.mkdir(mode=0o2770)
+        leaf.chmod(0o2770)
+
+        def wrong_owner(fd):
+            info = REAL_FSTAT(fd)
+            if os.readlink(f"/proc/self/fd/{fd}") == str(leaf):
+                return mock.Mock(st_uid=info.st_uid + 1, st_gid=info.st_gid, st_mode=info.st_mode)
+            return info
+        with mock.patch.object(helper.os, "fstat", side_effect=wrong_owner):
+            with self.assertRaisesRegex(ValueError, "unsafe directory"):
+                helper.ensure_bridge()
 
     def test_service_user_config_and_rejections(self):
         conf = self.root.parent / "tenants.conf"
@@ -151,7 +186,8 @@ class RelayInstanceTests(unittest.TestCase):
             return info
 
         service = mock.Mock(pw_uid=os.getuid(), pw_gid=self.gid)
-        service_config = {"RELAY_SERVICE_USER": "telegram-relay", "_uid_range": (20000, 29999)}
+        tenant_range = (30000, 39999) if 20000 <= os.getuid() <= 29999 else (20000, 29999)
+        service_config = {"RELAY_SERVICE_USER": "telegram-relay", "_uid_range": tenant_range}
         with mock.patch.object(helper, "root_fd", side_effect=REAL_ROOT_FD), \
              mock.patch.object(helper, "config", return_value=service_config), \
              mock.patch.object(helper.grp, "getgrnam", return_value=mock.Mock(gr_gid=self.gid)), \

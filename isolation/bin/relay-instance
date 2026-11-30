@@ -12,6 +12,7 @@ ROOT = "/var/lib/telegram-ai/relay"
 CONF = "/etc/telegram-ai/tenants.conf"
 LEAVES = ("ask_queue", "ask_result", "tool_queue", "tool_result",
           "tool_context", "xask_queue", "xask_result", "xask_reset", "personas")
+BRIDGE_LEAVES = ("queue", "result", "final")
 INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 TENANT_RE = re.compile(r"^[0-9]{5,15}$")
 PREFIX_RE = re.compile(r"^[a-z][a-z0-9_-]{0,7}$")
@@ -133,6 +134,26 @@ def ensure_dir(parent_fd, name, uid, gid, mode):
     return fd
 
 
+def ensure_bridge():
+    values = config()
+    root, gid = root_fd(values)
+    try:
+        uid = pwd.getpwnam(values.get("RELAY_SERVICE_USER", "telegram-relay")).pw_uid
+        bridge_root = ensure_dir(root, "_bridge", uid, gid, 0o2770)
+        try:
+            for name in ("claude", "codex"):
+                bridge = ensure_dir(bridge_root, name, uid, gid, 0o2770)
+                try:
+                    for leaf in BRIDGE_LEAVES:
+                        os.close(ensure_dir(bridge, leaf, uid, gid, 0o2770))
+                finally:
+                    os.close(bridge)
+        finally:
+            os.close(bridge_root)
+    finally:
+        os.close(root)
+
+
 def run(action, instance, tenant_id=None):
     if not INSTANCE_RE.fullmatch(instance) or instance == "_state":
         fail("invalid instance")
@@ -190,8 +211,12 @@ def run(action, instance, tenant_id=None):
 
 
 def main(argv):
+    if argv[1:] == ["ensure-bridge"]:
+        ensure_bridge()
+        print("ensure-bridge: ok")
+        return
     if len(argv) not in (3, 4) or argv[1] not in ("ensure", "remove", "status") or (argv[1] == "ensure") != (len(argv) == 4):
-        fail("usage: relay-instance ensure <instance> <tenant-id> | remove <instance> | status <instance>")
+        fail("usage: relay-instance ensure <instance> <tenant-id> | remove <instance> | status <instance> | ensure-bridge")
     run(argv[1], argv[2], argv[3] if len(argv) == 4 else None)
     print(f"{argv[1]}: {argv[2]}: ok")
 

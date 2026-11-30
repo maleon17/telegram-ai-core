@@ -57,6 +57,17 @@ def test_stale_or_malformed_entries_are_not_returned(config, tmp_path):
     assert registry.component("core")["path"] == str(tmp_path)
 
 
+def test_delegate_dir_keeps_bridge_available_when_checkout_is_inaccessible(config, tmp_path):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    checkout = tmp_path / "inaccessible-checkout"
+    registry.register("claude-bridge", path=str(checkout), delegate_dir=str(shared))
+    assert registry.component("claude-bridge") == {
+        "path": str(checkout), "delegate_dir": str(shared)}
+    shared.rmdir()
+    assert registry.component("claude-bridge") is None
+
+
 def test_rejects_bad_names_and_missing_path(config, tmp_path):
     for name in ("../evil", "Upper", "", "a" * 40):
         with pytest.raises(ValueError):

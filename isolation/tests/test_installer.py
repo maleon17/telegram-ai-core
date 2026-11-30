@@ -74,6 +74,8 @@ class InstallerTests(unittest.TestCase):
                       (self.stage / "etc/sudoers.d/96-tenant-erase").read_text())
         self.assertIn("/usr/local/sbin/tenant-provision unlock *",
                       (self.stage / "etc/sudoers.d/92-tenant-provision").read_text())
+        self.assertIn("/usr/local/sbin/relay-instance ensure-bridge",
+                      (self.stage / "etc/sudoers.d/97-relay-instance").read_text())
         self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai/relay").stat().st_mode), 0o751)
         self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai").stat().st_mode), 0o711)
         self.assertEqual(stat.S_IMODE((self.stage / "var/lib/telegram-ai/relay/_state").stat().st_mode), 0o700)
@@ -97,7 +99,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual((self.stage / "usr/local/sbin/tenant-run").read_text(), "changed\n")
 
     def test_relay_service_user_and_parent_mode(self):
-        service_user = pwd.getpwuid(os.getuid()).pw_name
+        service_user = (pwd.getpwnam("nobody").pw_name if 20000 <= os.getuid() <= 29999
+                        else pwd.getpwuid(os.getuid()).pw_name)
         options = ("--relay-service-user", service_user)
         result = self.run_installer(*options, "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)

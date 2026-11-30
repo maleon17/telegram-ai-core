@@ -351,12 +351,14 @@ def _reload_relay_config_if_changed():
             print(f"cmd_queue: relay config reload skipped: {exc}", file=sys.stderr, flush=True)
 
 
-def _atomic_json(path, data):
+def _atomic_json(path, data, mode=None):
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".tmp-", dir=directory)
     try:
-        if RELAY_ROOT and directory.startswith("/proc/self/fd/"):
+        if mode is not None:
+            os.fchmod(fd, mode)
+        elif RELAY_ROOT and directory.startswith("/proc/self/fd/"):
             os.fchmod(fd, 0o660)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(data, handle)
@@ -973,6 +975,7 @@ DELEGATE_ACCEPT_TIMEOUT_S = 20
 DELEGATE_DEFAULT_WAIT_S = 240
 DELEGATE_MAX_WAIT_S = 480
 DELEGATE_POLL_S = 0.5
+DELEGATE_FINAL_MAX_BYTES = 1024 * 1024
 
 
 def _delegation_refusal(call_data):
@@ -1032,8 +1035,15 @@ def _delegate_to_bridge(owner_id, args):
     entry = registry.component(component)
     if not entry:
         return f"Не выполнено: {agent}-бридж на этом сервере не установлен."
-    queue_dir = os.path.join(entry["path"], "cross_delegate_queue")
-    result_dir = os.path.join(entry["path"], "cross_delegate_result")
+    delegate_dir = entry.get("delegate_dir")
+    if not isinstance(delegate_dir, str) or not os.path.isabs(delegate_dir):
+        delegate_dir = None
+    if delegate_dir:
+        queue_dir = os.path.join(delegate_dir, "queue")
+        result_dir = os.path.join(delegate_dir, "result")
+    else:
+        queue_dir = os.path.join(entry["path"], "cross_delegate_queue")
+        result_dir = os.path.join(entry["path"], "cross_delegate_result")
     if not os.path.isdir(queue_dir) or not os.path.isdir(result_dir):
         # Never create directories inside another product's checkout.
         return f"Не выполнено: {agent}-бридж установлен, но ещё ни разу не запускался."
@@ -1041,7 +1051,8 @@ def _delegate_to_bridge(owner_id, args):
     request_path = os.path.join(queue_dir, request_id + ".json")
     result_path = os.path.join(result_dir, request_id + ".json")
     try:
-        _atomic_json(request_path, {"chat_id": chat_id, "text": prompt})
+        _atomic_json(request_path, {"chat_id": chat_id, "text": prompt},
+                     mode=0o660 if delegate_dir else None)
     except OSError as exc:
         return f"Не выполнено: не удалось передать задачу бриджу: {exc}"
 
@@ -1087,12 +1098,33 @@ def _delegate_to_bridge(owner_id, args):
     )
     if wait <= 0 or not isinstance(final, dict) or not isinstance(final.get("path"), str):
         return still_running if wait > 0 else f"Задача принята: {text}"
+    if delegate_dir:
+        try:
+            final_root = os.path.join(os.path.realpath(delegate_dir), "final")
+            final_path = os.path.realpath(final["path"])
+            inside_final = (os.path.realpath(final_root) == final_root
+                            and os.path.commonpath((final_root, final_path)) == final_root
+                            and final_path != final_root)
+        except (OSError, ValueError):
+            inside_final = False
+        if not inside_final:
+            return still_running
     after_ts = float(final.get("after_ts") or 0)
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         try:
-            with open(final["path"], encoding="utf-8") as handle:
-                data = json.load(handle)
+            if delegate_dir:
+                fd = os.open(final["path"], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                with os.fdopen(fd, "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > DELEGATE_FINAL_MAX_BYTES:
+                        data = None
+                    else:
+                        payload = handle.read(DELEGATE_FINAL_MAX_BYTES + 1)
+                        data = json.loads(payload) if len(payload) <= DELEGATE_FINAL_MAX_BYTES else None
+            else:
+                with open(final["path"], encoding="utf-8") as handle:
+                    data = json.load(handle)
         except (OSError, ValueError):
             data = None
         if isinstance(data, dict) and float(data.get("ts") or 0) >= after_ts:

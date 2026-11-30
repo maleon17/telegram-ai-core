@@ -104,12 +104,13 @@ def components():
 
 def component(name):
     """One component's fields, or None when it is not registered or its
-    checkout has disappeared (a stale entry must not send callers to a
-    directory that is no longer there)."""
+    usable directory has disappeared."""
     entry = _read().get(name)
     if not entry:
         return None
-    path = entry.get("path")
+    delegate_dir = entry.get("delegate_dir")
+    path = (delegate_dir if isinstance(delegate_dir, str) and os.path.isabs(delegate_dir)
+            else entry.get("path"))
     if not isinstance(path, str) or not os.path.isdir(path):
         return None
     return entry
