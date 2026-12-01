@@ -1,7 +1,9 @@
 """Filesystem isolation checks without opening a socket."""
 import importlib.util
+import io
 import json
 import os
+import re
 import stat
 import threading
 import time
@@ -11,7 +13,7 @@ import pytest
 
 
 LEAVES = ("ask_queue", "ask_result", "tool_queue", "tool_result",
-          "tool_context", "xask_queue", "xask_result", "xask_reset", "personas")
+          "tool_context", "xask_queue", "xask_result", "xask_reset", "personas", "uploads")
 
 
 @pytest.fixture
@@ -60,6 +62,80 @@ def run_without_blocking(call):
     if error is not None:
         raise error
     return value
+
+
+def upload(q, instance, filename="report.txt", content=b"hello"):
+    boundary = "upload-boundary"
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+            f'filename="{filename}"\r\n\r\n').encode() + content + f"\r\n--{boundary}--".encode()
+    h = handler(q, instance, "/upload")
+    h.headers = {"Content-Type": f"multipart/form-data; boundary={boundary}",
+                 "Content-Length": str(len(body))}
+    h.rfile = io.BytesIO(body)
+    h.do_POST()
+    return h.reply
+
+
+def test_uploads_are_readable_and_scoped(relay):
+    q, root = relay
+    status, answer = upload(q, "alpha")
+    assert status == 200
+    path = Path(answer["path"])
+    assert path.parent == root / "alpha/uploads"
+    assert re.fullmatch(r"[0-9a-f]{32}_report\.txt", path.name)
+    assert path.read_bytes() == b"hello"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o660
+    assert not list((root / "beta/uploads").iterdir())
+    assert q._artifact_registered("alpha", str(path))
+    assert not q._artifact_registered("beta", str(path))
+    assert Path(q._artifact_path("alpha", str(path))).is_file()
+
+
+def test_upload_rejects_traversal_and_unsafe_leaves(relay, tmp_path):
+    q, root = relay
+    assert upload(q, "alpha", "../escape.txt")[1]["status"] == "error"
+    assert not list((root / "alpha/uploads").iterdir())
+    own = root / "alpha/uploads"
+    own.rmdir()
+    own.symlink_to(root / "beta/uploads", target_is_directory=True)
+    with pytest.raises(OSError):
+        upload(q, "alpha")
+    assert not list((root / "beta/uploads").iterdir())
+    own.unlink()
+    os.mkfifo(own)
+    with pytest.raises(OSError):
+        run_without_blocking(lambda: upload(q, "alpha"))
+    own.unlink()
+    own.mkdir()
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret")
+    (own / "link.txt").symlink_to(outside)
+    os.mkfifo(own / "pipe.txt")
+    assert not q._register_artifact("alpha", str(own / "link.txt"))
+    assert not run_without_blocking(lambda: q._register_artifact("alpha", str(own / "pipe.txt")))
+
+
+def test_trigger_send_file_uses_only_own_regular_uploads(relay, tmp_path):
+    q, root = relay
+    own = root / "alpha/uploads/report.txt"
+    own.write_text("hello")
+    other = root / "beta/uploads/report.txt"
+    other.write_text("private")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret")
+    (own.parent / "link.txt").symlink_to(outside)
+    os.mkfifo(own.parent / "pipe.txt")
+
+    def refusal(path):
+        return q._trigger_send_file_refusal("alpha", {
+            "tool": "send_file", "requester_id": "trigger:one", "args": {"path": str(path)},
+        })
+
+    assert refusal(own) is None
+    assert not q._register_artifact("alpha", str(other))
+    for path in (other, outside, own.parent / "link.txt", own.parent / "pipe.txt",
+                 own.parent / "missing.txt", own.parent / "../uploads/report.txt"):
+        assert run_without_blocking(lambda: refusal(path)) is not None
 
 
 def test_personas_are_scoped_and_use_product_templates(relay, tmp_path, monkeypatch):

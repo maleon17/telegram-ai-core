@@ -43,6 +43,8 @@ class RelayInstanceTests(unittest.TestCase):
 
     def test_ensure_status_idempotence_and_empty_remove(self):
         helper.run("ensure", "worker", "12345")
+        self.assertEqual(len(helper.LEAVES), 10)
+        (self.root / "worker/uploads").rmdir()
         helper.run("ensure", "worker", "12345")
         self.assertEqual(self.acl.call_count, 2 * len(helper.LEAVES))
         self.assertTrue(any("d:u:t12345:rwX" in call.args[0] for call in self.acl.call_args_list))

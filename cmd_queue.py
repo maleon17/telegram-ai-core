@@ -174,10 +174,10 @@ def _retire_queue_fd(fd):
 
 def _queue_dir(instance_id, leaf):
     """Return a stable Linux directory-fd path; never follow tenant links."""
-    if leaf not in (*_QUEUE_LEGACY_NAMES, "personas") or (RELAY_ROOT and not _safe_instance_id(instance_id)):
+    if leaf not in (*_QUEUE_LEGACY_NAMES, "personas", "uploads") or (RELAY_ROOT and not _safe_instance_id(instance_id)):
         raise ValueError("invalid queue instance or leaf")
     if not RELAY_ROOT:
-        if leaf == "personas" or _QUEUE_LEGACY_NAMES[leaf] is None:
+        if leaf in ("personas", "uploads") or _QUEUE_LEGACY_NAMES[leaf] is None:
             raise ValueError("tool context is managed by the watcher")
         return globals()[_QUEUE_LEGACY_NAMES[leaf]]
     key = (instance_id, leaf)
@@ -460,16 +460,68 @@ def _artifact_path(instance_id, path):
     return os.path.join(RELAY_STATE_DIR, "artifacts", instance_id, key + ".json")
 
 
-def _register_artifact(instance_id, path):
-    resolved = os.path.realpath(path)
-    if not os.path.isabs(resolved) or not os.path.isfile(resolved):
+def _uploads_path(instance_id):
+    return os.path.join(RELAY_ROOT if RELAY_ROOT else ARTIFACT_DIR, instance_id, "uploads")
+
+
+def _open_upload(instance_id, path):
+    """Open one regular file in this instance's uploads leaf without following links."""
+    uploads = _uploads_path(instance_id)
+    if os.path.dirname(path) != uploads or os.path.basename(path) in ("", ".", ".."):
+        raise ValueError("file is outside instance uploads")
+    leaf = _queue_dir(instance_id, "uploads")
+    fd = os.open(os.path.join(leaf, os.path.basename(path)),
+                 os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except BaseException:
+        os.close(fd)
+        raise
+    if not regular:
+        os.close(fd)
+        raise ValueError("invalid upload file")
+    return fd
+
+
+def _upload_artifact_path(instance_id, path):
+    """Return an uploads path only when it is a direct child of this instance."""
+    uploads = _uploads_path(instance_id)
+    return path if path.startswith(uploads + os.sep) else None
+
+
+def _is_instance_upload(path):
+    if not RELAY_ROOT or not path.startswith(RELAY_ROOT + os.sep):
         return False
+    parts = os.path.relpath(path, RELAY_ROOT).split(os.sep)
+    return len(parts) >= 3 and parts[1] == "uploads"
+
+
+def _register_artifact(instance_id, path):
+    if RELAY_ROOT and _upload_artifact_path(instance_id, path):
+        try:
+            os.close(_open_upload(instance_id, path))
+        except (OSError, ValueError):
+            return False
+        resolved = path
+    else:
+        resolved = os.path.realpath(path)
+        if _is_instance_upload(resolved):
+            return False
+        if not os.path.isabs(resolved) or not os.path.isfile(resolved):
+            return False
     _atomic_json(_artifact_path(instance_id, resolved), {"path": resolved})
     return True
 
 
 def _artifact_registered(instance_id, path):
-    resolved = os.path.realpath(path)
+    resolved = path if RELAY_ROOT and _upload_artifact_path(instance_id, path) else os.path.realpath(path)
+    if RELAY_ROOT and not _upload_artifact_path(instance_id, path) and _is_instance_upload(resolved):
+        return False
+    if RELAY_ROOT and _upload_artifact_path(instance_id, resolved):
+        try:
+            os.close(_open_upload(instance_id, resolved))
+        except (OSError, ValueError):
+            return False
     try:
         with open(_artifact_path(instance_id, resolved), encoding="utf-8") as handle:
             record = json.load(handle)
@@ -1009,10 +1061,18 @@ def _trigger_send_file_refusal(instance_id, call_data):
     if not str(call_data.get("requester_id") or "").startswith("trigger:"):
         return None
     args = call_data.get("args") if isinstance(call_data.get("args"), dict) else {}
-    path = os.path.realpath(str(args.get("path") or ""))
-    uploads = os.path.realpath(os.path.join(ARTIFACT_DIR, instance_id, "uploads"))
-    if path.startswith(uploads + os.sep) and os.path.isfile(path):
-        return None
+    path = str(args.get("path") or "")
+    if RELAY_ROOT:
+        try:
+            os.close(_open_upload(instance_id, path))
+            return None
+        except (OSError, ValueError):
+            pass
+    else:
+        path = os.path.realpath(path)
+        uploads = os.path.realpath(_uploads_path(instance_id))
+        if path.startswith(uploads + os.sep) and os.path.isfile(path):
+            return None
     return (
         "Не выполнено: из триггера можно отправлять только файлы, созданные инструментом "
         "create_file или присланные в чат."
@@ -1352,11 +1412,21 @@ class Queue(BaseHTTPRequestHandler):
                 self._json({"status": "error", "message": "Некорректное имя файла"})
                 return
             fname = fname[:180]
-            outbox = os.path.join(ARTIFACT_DIR, instance_id, "uploads")
-            os.makedirs(outbox, mode=0o700, exist_ok=True)
-            save_path = os.path.join(outbox, f"{uuid.uuid4().hex}_{fname}")
-            with open(save_path, "wb") as f:
-                f.write(file_data)
+            outbox = _uploads_path(instance_id)
+            if RELAY_ROOT:
+                leaf = _queue_dir(instance_id, "uploads")
+                name = f"{uuid.uuid4().hex}_{fname}"
+                save_path = os.path.join(outbox, name)
+                fd = os.open(os.path.join(leaf, name),
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o660)
+                with os.fdopen(fd, "wb") as f:
+                    os.fchmod(f.fileno(), 0o660)
+                    f.write(file_data)
+            else:
+                os.makedirs(outbox, mode=0o700, exist_ok=True)
+                save_path = os.path.join(outbox, f"{uuid.uuid4().hex}_{fname}")
+                with open(save_path, "wb") as f:
+                    f.write(file_data)
             _register_artifact(instance_id, save_path)
             self._json({"status": "ok", "path": save_path, "filename": fname})
             return
@@ -1663,7 +1733,8 @@ class Queue(BaseHTTPRequestHandler):
             qs = urllib.parse.urlparse(self.path).query
             params = urllib.parse.parse_qs(qs)
             filepath = params.get("path", [None])[0]
-            resolved = os.path.realpath(filepath) if filepath else None
+            resolved = (filepath if RELAY_ROOT and filepath and _upload_artifact_path(instance_id, filepath)
+                        else os.path.realpath(filepath) if filepath else None)
             if not resolved or not _artifact_registered(instance_id, resolved):
                 # A manifest belonging to another instance gets a distinct
                 # forbidden response; an unregistered path never discloses
@@ -1676,8 +1747,12 @@ class Queue(BaseHTTPRequestHandler):
                 return
             if os.path.isfile(resolved):
                 filepath = resolved
-                with open(filepath, "rb") as f:
-                    data = f.read()
+                if RELAY_ROOT and _upload_artifact_path(instance_id, filepath):
+                    with os.fdopen(_open_upload(instance_id, filepath), "rb") as f:
+                        data = f.read()
+                else:
+                    with open(filepath, "rb") as f:
+                        data = f.read()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 fname = os.path.basename(filepath)
