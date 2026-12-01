@@ -114,6 +114,8 @@ python3 module/build.py --install  # also copies each module into its product ch
 
 Never edit the generated files — in `dist/` or in the product repositories — change the template and rebuild.
 
+When a request includes a video of up to 50 MB, the module uploads it for the agent and includes an audio transcript and a hint for extracting frames. Larger videos are reported without downloading.
+
 Module commands (CodexAsk uses the `x` prefix: `.xask`, `.xstop`, …):
 
 | Command | What it does |

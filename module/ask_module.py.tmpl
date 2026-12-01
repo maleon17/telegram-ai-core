@@ -1475,14 +1475,16 @@ class @@MODULE@@(loader.Module):
             error = f"Gemini: {gemini_error}; Mistral: {e}" if gemini_error else e
             return _t("transcript_failed", error=error)
 
-    async def _transcribe_video_note(self, data: bytes) -> str:
-        """Extract a circle video's audio track, then use the normal Voxtral path."""
+    async def _transcribe_video_audio(self, data: bytes, *, video_note: bool) -> str:
+        """Extract a video's audio track and transcribe it with the voice path."""
+        kind = "video_note" if video_note else "video"
         if not data:
-            return _t("video_note_download_failed")
-        workdir = tempfile.mkdtemp(prefix="jarvis_video_note_")
-        source = os.path.join(workdir, "video_note.mp4")
-        audio = os.path.join(workdir, "audio.wav")
+            return _t(f"{kind}_download_failed")
+        workdir = None
         try:
+            workdir = tempfile.mkdtemp(prefix=f"jarvis_{kind}_")
+            source = os.path.join(workdir, f"{kind}.mp4")
+            audio = os.path.join(workdir, "audio.wav")
             with open(source, "wb") as handle:
                 handle.write(data)
             process = await asyncio.create_subprocess_exec(
@@ -1491,22 +1493,28 @@ class @@MODULE@@(loader.Module):
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
             )
             try:
-                _, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
+                _, stderr = await asyncio.wait_for(process.communicate(), timeout=30 if video_note else 120)
             except asyncio.TimeoutError:
                 process.kill()
                 await process.communicate()
-                return _t("video_note_timeout")
+                return _t(f"{kind}_timeout")
             if process.returncode or not os.path.exists(audio):
                 detail = stderr.decode("utf-8", "replace").strip()[:300]
-                return _t("video_note_extract_failed", error=detail or "ffmpeg error")
+                if not video_note and "matches no streams" in detail:
+                    return _t("video_no_audio")
+                return _t(f"{kind}_extract_failed", error=detail or "ffmpeg error")
             with open(audio, "rb") as handle:
-                return await self._transcribe_voice(handle.read(), filename="video_note.wav")
+                return await self._transcribe_voice(handle.read(), filename=f"{kind}.wav")
         except FileNotFoundError:
-            return _t("video_note_no_ffmpeg")
+            return _t(f"{kind}_no_ffmpeg")
         except Exception as e:
-            return _t("video_note_failed", error=e)
+            return _t(f"{kind}_failed", error=e)
         finally:
-            shutil.rmtree(workdir, ignore_errors=True)
+            if workdir:
+                shutil.rmtree(workdir, ignore_errors=True)
+
+    async def _transcribe_video_note(self, data: bytes) -> str:
+        return await self._transcribe_video_audio(data, video_note=True)
 
     async def _describe_attachment(self, msg):
         """Returns context text describing msg's OWN media attachment
@@ -1517,9 +1525,7 @@ class @@MODULE@@(loader.Module):
         hardcoded [:10000] char cutoff, which truncated real files mid-word;
         routing everything through a real path removes that ceiling
         entirely (Claude reads however much of the file it actually needs).
-        Video/audio/stickers stay a text placeholder; actually
-        fetching+converting those is the one piece explicitly not solved
-        here (needs a live run against the real bot to get right).
+        Videos are uploaded with an audio transcript and frame extraction hint.
         Shared by _get_reply_file (a REPLIED-to message's attachment) and
         the trigger-firing paths (_fire_agent_action/_fire_reply_via_agent),
         which used to describe the triggering message via its raw_text
@@ -1528,6 +1534,36 @@ class @@MODULE@@(loader.Module):
         filename mention with no real path its allowed Read tool could
         open)."""
         try:
+            video = getattr(msg, "video", None)
+            if video:
+                size = getattr(video, "size", None)
+                if size is not None and size > 50 * 1024 * 1024:
+                    mb = f"{size / 1024 / 1024:.6f}".rstrip("0").rstrip(".")
+                    return _t("reply_video_too_large", mb=mb)
+                attributes = getattr(video, "attributes", None) or []
+                name = next((getattr(attr, "file_name") for attr in attributes
+                             if getattr(attr, "file_name", None)), "video.mp4")
+                duration = next((getattr(attr, "duration") for attr in attributes
+                                 if getattr(attr, "duration", None) is not None), None)
+                try:
+                    data = await self._client.download_file(video, bytes)
+                except Exception:
+                    return _t("video_download_failed")
+                if not data:
+                    return _t("video_download_failed")
+                try:
+                    path = await self._upload_to_lightrag(data, name)
+                except Exception:
+                    path = None
+                if not path:
+                    return _t("reply_video_upload_failed", name=name)
+                transcript = await self._transcribe_video_audio(data, video_note=False)
+                if len(transcript) > 6000:
+                    transcript = transcript[:6000] + _t("video_transcript_truncated")
+                return _t("reply_video", name=name, kb=len(data) // 1024,
+                          duration=duration if duration is not None else _t("video_unknown_duration"),
+                          path=path, transcript=transcript)
+
             if msg.document:
                 fname = ""
                 for attr in getattr(msg.document, "attributes", []):
@@ -1563,9 +1599,6 @@ class @@MODULE@@(loader.Module):
                     return _t("reply_image", path=path)
                 return _t("reply_image_failed")
 
-            if msg.video:
-                sz = getattr(msg.video, "size", 0)
-                return _t("reply_video", kb=sz // 1024)
             if msg.video_note:
                 data = await self._client.download_file(msg.video_note, bytes)
                 transcript = await self._transcribe_video_note(data)
