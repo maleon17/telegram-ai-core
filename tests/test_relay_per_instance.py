@@ -7,6 +7,7 @@ import re
 import stat
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -74,6 +75,126 @@ def upload(q, instance, filename="report.txt", content=b"hello"):
     h.rfile = io.BytesIO(body)
     h.do_POST()
     return h.reply
+
+
+def stream_upload(q, instance, filename="report.txt", content=b"hello", length=None):
+    h = handler(q, instance, "/upload_stream?filename=" + urllib.parse.quote(filename, safe=""))
+    h.headers = {"Content-Type": "application/octet-stream",
+                 "Content-Length": str(len(content) if length is None else length)}
+    h.rfile = io.BytesIO(content)
+    h.do_POST()
+    return h.reply
+
+
+def test_stream_upload_is_chunked_registered_and_scoped(relay):
+    q, root = relay
+    content = b"a" * (q.UPLOAD_CHUNK_BYTES + 17)
+    status, answer = stream_upload(q, "alpha", "report.bin", content)
+    path = Path(answer["path"])
+    assert status == 200 and answer["status"] == "ok" and answer["filename"] == "report.bin"
+    assert path.parent == root / "alpha/uploads"
+    assert re.fullmatch(r"[0-9a-f]{32}_report\.bin", path.name)
+    assert path.read_bytes() == content
+    assert stat.S_IMODE(path.stat().st_mode) == 0o660
+    assert q._artifact_registered("alpha", str(path))
+    assert not q._artifact_registered("beta", str(path))
+    assert not list((root / "beta/uploads").iterdir())
+
+
+def test_stream_upload_rejects_bad_name_linked_leaf_and_size(relay, monkeypatch):
+    q, root = relay
+    own = root / "alpha/uploads"
+    for name in ("../escape", "a/../escape", "..", "a\x00b"):
+        assert stream_upload(q, "alpha", name)[1]["status"] == "error"
+    monkeypatch.setattr(q, "STREAM_UPLOAD_MAX_BYTES", 4)
+    h = handler(q, "alpha", "/upload_stream?filename=report.txt")
+    h.headers = {"Content-Type": "application/octet-stream", "Content-Length": "5"}
+    h.rfile = type("Unreadable", (), {"read": lambda self, _: pytest.fail("body was read")})()
+    h.do_POST()
+    assert h.reply[1]["status"] == "error"
+    assert not list(own.iterdir())
+    monkeypatch.setattr(q, "STREAM_UPLOAD_MAX_BYTES", 4 * 1024 ** 3)
+    fixed = "e" * 32
+    monkeypatch.setattr(q.uuid, "uuid4", lambda: type("UUID", (), {"hex": fixed})())
+    (own / f"{fixed}_report.txt").symlink_to(root / "beta/uploads/target")
+    assert stream_upload(q, "alpha")[1]["status"] == "error"
+    assert (own / f"{fixed}_report.txt").is_symlink()
+    (own / f"{fixed}_report.txt").unlink()
+    own.rmdir()
+    own.symlink_to(root / "beta/uploads", target_is_directory=True)
+    assert stream_upload(q, "alpha")[1]["status"] == "error"
+    assert not list((root / "beta/uploads").iterdir())
+
+
+def test_stream_upload_interruption_removes_partial_file(relay):
+    q, root = relay
+    status, answer = stream_upload(q, "alpha", content=b"short", length=10)
+    assert status == 200 and answer["status"] == "error"
+    assert not list((root / "alpha/uploads").iterdir())
+    assert not (root / "_state/relay_state/artifacts/alpha").exists()
+
+
+def test_stream_upload_quota_sweeps_expired_and_preserves_other_instance(relay, monkeypatch):
+    q, root = relay
+    monkeypatch.setattr(q, "UPLOAD_QUOTA_BYTES", 8)
+    monkeypatch.setattr(q, "UPLOAD_TTL_S", 10)
+    old = root / "alpha/uploads" / ("a" * 32 + "_old.bin")
+    old.write_bytes(b"123456")
+    q._register_artifact("alpha", str(old))
+    os.utime(old, (time.time() - 20, time.time() - 20))
+    other = root / "beta/uploads" / ("b" * 32 + "_other.bin")
+    other.write_bytes(b"other")
+    os.utime(other, (time.time() - 20, time.time() - 20))
+    assert stream_upload(q, "alpha", content=b"new")[1]["status"] == "ok"
+    assert not old.exists() and not Path(q._artifact_path("alpha", str(old))).exists()
+    assert other.exists()
+    assert stream_upload(q, "alpha", content=b"123456")[1]["status"] == "error"
+    assert len(list((root / "alpha/uploads").iterdir())) == 1
+
+
+def test_upload_sweep_only_removes_expired_regular_uploads(relay, monkeypatch):
+    q, root = relay
+    monkeypatch.setattr(q, "UPLOAD_TTL_S", 10)
+    own = root / "alpha/uploads"
+    old = own / ("a" * 32 + "_old")
+    fresh = own / ("b" * 32 + "_fresh")
+    foreign = own / "ordinary.txt"
+    link = own / ("c" * 32 + "_link")
+    directory = own / ("d" * 32 + "_dir")
+    old.write_bytes(b"old")
+    fresh.write_bytes(b"fresh")
+    foreign.write_bytes(b"other")
+    link.symlink_to(old)
+    directory.mkdir()
+    q._register_artifact("alpha", str(old))
+    os.utime(old, (time.time() - 20, time.time() - 20))
+    os.utime(foreign, (time.time() - 20, time.time() - 20))
+    assert q._sweep_uploads() == 1
+    assert not old.exists() and not Path(q._artifact_path("alpha", str(old))).exists()
+    assert fresh.exists() and foreign.exists() and link.is_symlink() and directory.is_dir()
+    monkeypatch.setattr(q, "UPLOAD_TTL_S", 0)
+    os.utime(fresh, (time.time() - 20, time.time() - 20))
+    assert q._sweep_uploads() == 0 and fresh.exists()
+
+
+def test_legacy_stream_upload_and_sweep(monkeypatch, tmp_path):
+    monkeypatch.delenv("JARVIS_RELAY_ROOT", raising=False)
+    monkeypatch.setenv("JARVIS_STATE_DIR", str(tmp_path / "legacy"))
+    spec = importlib.util.spec_from_file_location("legacy_stream_relay", Path(__file__).parents[1] / "cmd_queue.py")
+    q = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(q)
+    status, answer = stream_upload(q, "alpha", "legacy.bin", b"payload")
+    path = Path(answer["path"])
+    assert status == 200 and path.parent == Path(q.ARTIFACT_DIR) / "alpha/uploads"
+    assert path.read_bytes() == b"payload" and q._artifact_registered("alpha", str(path))
+    other = Path(q.ARTIFACT_DIR) / "beta/uploads" / ("b" * 32 + "_other")
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"other")
+    os.utime(path, (time.time() - 90000, time.time() - 90000))
+    os.utime(other, (time.time() - 90000, time.time() - 90000))
+    assert q._sweep_uploads() == 2
+    assert not path.exists() and not other.exists()
+    assert not Path(q._artifact_path("alpha", str(path))).exists()
 
 
 def test_uploads_are_readable_and_scoped(relay):

@@ -126,6 +126,15 @@ TOOL_TIMEOUT_S = float(os.environ.get("JARVIS_TOOL_TIMEOUT_S", "30"))
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _SAFE_INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+STREAM_UPLOAD_MAX_BYTES = int(os.environ.get("JARVIS_UPLOAD_MAX_BYTES", str(4 * 1024 ** 3)))
+UPLOAD_QUOTA_BYTES = int(os.environ.get("JARVIS_UPLOAD_QUOTA_BYTES", str(10 * 1024 ** 3)))
+UPLOAD_TTL_S = int(os.environ.get("JARVIS_UPLOAD_TTL_S", "86400"))
+UPLOAD_SWEEP_S = int(os.environ.get("JARVIS_UPLOAD_SWEEP_S", "600"))
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+UPLOAD_SWEEP_LIMIT = 5000
+_UPLOAD_NAME_RE = re.compile(r"^[0-9a-f]{32}_.+$", re.DOTALL)
+_UPLOAD_LOCKS = {}
+_UPLOAD_LOCKS_LOCK = threading.Lock()
 MAX_QUEUE_FILE_BYTES = 8 * 1024 * 1024
 
 # Authentication is intentionally loaded only by the relay entry point.  The
@@ -462,6 +471,111 @@ def _artifact_path(instance_id, path):
 
 def _uploads_path(instance_id):
     return os.path.join(RELAY_ROOT if RELAY_ROOT else ARTIFACT_DIR, instance_id, "uploads")
+
+
+def _upload_lock(instance_id):
+    with _UPLOAD_LOCKS_LOCK:
+        return _UPLOAD_LOCKS.setdefault(instance_id, threading.RLock())
+
+
+def _upload_dir_fd(instance_id, create=False):
+    if RELAY_ROOT:
+        path = _queue_dir(instance_id, "uploads")
+        # _queue_dir returns the relay's own /proc/self/fd link to a safely
+        # opened leaf; O_NOFOLLOW would reject that link itself.
+        return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    else:
+        path = _uploads_path(instance_id)
+        if create:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+
+def _upload_bytes_used(dir_fd):
+    total = 0
+    with os.scandir(dir_fd) as entries:
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
+
+
+def _sweep_instance_uploads(instance_id, now, limit):
+    if UPLOAD_TTL_S <= 0 or limit <= 0:
+        return 0
+    removed = 0
+    try:
+        with _upload_lock(instance_id):
+            dir_fd = _upload_dir_fd(instance_id)
+            try:
+                with os.scandir(dir_fd) as entries:
+                    for entry in entries:
+                        if removed >= limit:
+                            break
+                        if not _UPLOAD_NAME_RE.fullmatch(entry.name):
+                            continue
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                            if not stat.S_ISREG(info.st_mode) or now - info.st_mtime <= UPLOAD_TTL_S:
+                                continue
+                            os.unlink(entry.name, dir_fd=dir_fd)
+                            removed += 1
+                            try:
+                                os.unlink(_artifact_path(instance_id, os.path.join(_uploads_path(instance_id), entry.name)))
+                            except FileNotFoundError:
+                                pass
+                        except (OSError, ValueError):
+                            continue
+            finally:
+                os.close(dir_fd)
+    except (OSError, ValueError):
+        pass
+    return removed
+
+
+def _upload_instances():
+    base = RELAY_ROOT or ARTIFACT_DIR
+    try:
+        with os.scandir(base) as entries:
+            instances = []
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False) and _safe_instance_id(entry.name):
+                        instances.append(entry.name)
+                except OSError:
+                    continue
+            return instances
+    except OSError:
+        # A deployed relay root may be searchable but not listable. Its
+        # configured instances are still reachable by their known names.
+        if RELAY_ROOT:
+            return [name for name in set(RELAY_OWNER_IDS) | set(RELAY_TOKENS.values())
+                    | set(RELAY_BRIDGE_TOKENS.values()) if _safe_instance_id(name)]
+        return []
+
+
+def _sweep_uploads():
+    if UPLOAD_TTL_S <= 0:
+        return 0
+    removed = 0
+    now = time.time()
+    for instance_id in _upload_instances():
+        if removed >= UPLOAD_SWEEP_LIMIT:
+            break
+        removed += _sweep_instance_uploads(instance_id, now, UPLOAD_SWEEP_LIMIT - removed)
+    if removed:
+        print(f"cmd_queue: upload sweep removed {removed} files", file=sys.stderr, flush=True)
+    return removed
+
+
+def _upload_sweep_loop():
+    while True:
+        try:
+            _sweep_uploads()
+        except Exception:
+            pass
+        time.sleep(max(1, UPLOAD_SWEEP_S))
 
 
 def _open_upload(instance_id, path):
@@ -1382,6 +1496,81 @@ class Queue(BaseHTTPRequestHandler):
         instance_id = self._authenticate()
         if instance_id is None:
             return
+        if self.path.startswith("/upload_stream?"):
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=True)
+            names = params.get("filename", [])
+            raw_fname = names[0] if len(names) == 1 else ""
+            normalized_fname = raw_fname.replace("\\", "/")
+            fname = os.path.basename(normalized_fname)
+            if (not fname or fname in (".", "..") or "\x00" in fname
+                    or ".." in normalized_fname.split("/")):
+                self._json({"status": "error", "message": "Некорректное имя файла"})
+                return
+            fname = fname[:180]
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/octet-stream":
+                self._json({"status": "error", "message": "Ожидался application/octet-stream"})
+                return
+            try:
+                raw_length = self.headers["Content-Length"]
+                content_length = int(raw_length)
+            except (KeyError, TypeError, ValueError):
+                self._json({"status": "error", "message": "Некорректный Content-Length"})
+                return
+            if content_length < 0 or content_length > STREAM_UPLOAD_MAX_BYTES:
+                self._json({"status": "error", "message": "Файл слишком большой"})
+                return
+            outbox = _uploads_path(instance_id)
+            name = f"{uuid.uuid4().hex}_{fname}"
+            save_path = os.path.join(outbox, name)
+            try:
+                dir_fd = _upload_dir_fd(instance_id, create=True)
+            except (OSError, ValueError):
+                self._json({"status": "error", "message": "Каталог загрузок недоступен"})
+                return
+            created = False
+            registered = False
+            try:
+                # The lock covers only the quota check and the file creation, so a long
+                # upload does not block other uploads or the sweeper of this instance.
+                with _upload_lock(instance_id):
+                    if _upload_bytes_used(dir_fd) + content_length > UPLOAD_QUOTA_BYTES:
+                        removed = _sweep_instance_uploads(instance_id, time.time(), UPLOAD_SWEEP_LIMIT)
+                        if removed:
+                            print(f"cmd_queue: upload sweep removed {removed} files", file=sys.stderr, flush=True)
+                        if _upload_bytes_used(dir_fd) + content_length > UPLOAD_QUOTA_BYTES:
+                            self._json({"status": "error", "message": "Превышена квота загрузок"})
+                            return
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                 0o660 if RELAY_ROOT else 0o666, dir_fd=dir_fd)
+                    created = True
+                connection = getattr(self, "connection", None)
+                if connection is not None:
+                    connection.settimeout(120)  # per read: a stalled client must not hold the thread forever
+                with os.fdopen(fd, "wb") as output:
+                    if RELAY_ROOT:
+                        os.fchmod(output.fileno(), 0o660)
+                    remaining = content_length
+                    while remaining:
+                        chunk = self.rfile.read(min(UPLOAD_CHUNK_BYTES, remaining))
+                        if not chunk:
+                            raise EOFError("incomplete upload")
+                        output.write(chunk)
+                        remaining -= len(chunk)
+                registered = _register_artifact(instance_id, save_path)
+                if not registered:
+                    raise OSError("artifact registration failed")
+            except (OSError, EOFError):
+                self._json({"status": "error", "message": "Загрузка прервана"})
+                return
+            finally:
+                if created and not registered:
+                    try:
+                        os.unlink(name, dir_fd=dir_fd)
+                    except FileNotFoundError:
+                        pass
+                os.close(dir_fd)
+            self._json({"status": "ok", "path": save_path, "filename": fname})
+            return
         if self.path == "/upload":
             content_type = self.headers.get("Content-Type", "")
             if "multipart/form-data" not in content_type.lower():
@@ -2195,6 +2384,7 @@ def main(argv=None):
     threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in servers[1:]]
     for thread in threads:
         thread.start()
+    threading.Thread(target=_upload_sweep_loop, daemon=True).start()
     try:
         servers[0].serve_forever()
     finally:
