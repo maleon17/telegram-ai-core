@@ -105,3 +105,73 @@ def test_photo_tools_register_outgoing_artifact_before_queue(monkeypatch, tmp_pa
         "set_chat_photo", "send_photo",
     ]
 
+
+
+def _relay_stub(monkeypatch, handler):
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            handler(self)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_relay_file_path_registers_a_file_the_relay_can_read(monkeypatch, tmp_path):
+    mcp = load_mcp(monkeypatch, tmp_path)
+    seen = []
+
+    def handler(request):
+        seen.append(request.path)
+        request.rfile.read(int(request.headers["Content-Length"]))
+        request.send_response(200)
+        request.end_headers()
+        request.wfile.write(b'{"status":"ok"}')
+
+    server = _relay_stub(monkeypatch, handler)
+    try:
+        monkeypatch.setattr(mcp, "CMDQ", f"http://127.0.0.1:{server.server_port}")
+        target = tmp_path / "report.txt"
+        target.write_text("data")
+        assert mcp._relay_file_path(str(target)) == str(target)
+        assert seen == ["/artifact"]
+    finally:
+        server.shutdown()
+
+
+def test_relay_file_path_uploads_a_file_the_relay_cannot_read(monkeypatch, tmp_path):
+    mcp = load_mcp(monkeypatch, tmp_path)
+    seen = {}
+
+    def handler(request):
+        length = int(request.headers["Content-Length"])
+        body = request.rfile.read(length)
+        if request.path == "/artifact":
+            request.send_response(404)
+            request.end_headers()
+            request.wfile.write(b'{"status":"error"}')
+            return
+        seen["path"] = request.path
+        seen["type"] = request.headers["Content-Type"]
+        seen["body"] = body
+        request.send_response(200)
+        request.end_headers()
+        request.wfile.write(b'{"status":"ok","path":"/relay/inst/uploads/abc_report.txt","filename":"report.txt"}')
+
+    server = _relay_stub(monkeypatch, handler)
+    try:
+        monkeypatch.setattr(mcp, "CMDQ", f"http://127.0.0.1:{server.server_port}")
+        target = tmp_path / "my report.txt"
+        target.write_text("payload")
+        assert mcp._relay_file_path(str(target)) == "/relay/inst/uploads/abc_report.txt"
+        assert seen["path"] == "/upload_stream?filename=my%20report.txt"
+        assert seen["type"] == "application/octet-stream"
+        assert seen["body"] == b"payload"
+    finally:
+        server.shutdown()

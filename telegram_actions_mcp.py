@@ -28,6 +28,8 @@ import hashlib
 import json
 import os
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -158,21 +160,48 @@ def _relay_headers(content_type=None):
     return headers
 
 
+def _relay_file_path(path: str) -> str:
+    """Make a local file usable by the relay and return the path to send.
+
+    A file the relay can already read (for example one made by create_file) is
+    registered as before. A file the relay cannot reach (the relay runs as its
+    own service user and cannot enter the agent's home) is streamed to the
+    relay's uploads and the returned path is used instead."""
+    artifact = json.dumps({"instance_id": INSTANCE_ID, "path": path}).encode()
+    try:
+        urllib.request.urlopen(urllib.request.Request(
+            f"{CMDQ}/artifact", data=artifact, headers=_relay_headers("application/json"), method="POST",
+        ), timeout=5)
+        return path
+    except urllib.error.HTTPError as error:
+        if error.code != 404 or not os.path.isfile(path):
+            raise
+    size = os.path.getsize(path)
+    with open(path, "rb") as handle:
+        request = urllib.request.Request(
+            f"{CMDQ}/upload_stream?filename={urllib.parse.quote(os.path.basename(path), safe='')}",
+            data=handle, method="POST",
+            headers={**_relay_headers("application/octet-stream"), "Content-Length": str(size)},
+        )
+        with urllib.request.urlopen(request, timeout=300) as response:
+            result = json.loads(response.read())
+    if result.get("status") != "ok" or not result.get("path"):
+        raise RuntimeError(result.get("message") or "upload failed")
+    return result["path"]
+
+
 def _call_tool(tool: str, args: dict, timeout_s: "float | None" = None) -> str:
     req_id = str(uuid.uuid4())
     deadline = time.time() + (POLL_TIMEOUT_S if timeout_s is None else timeout_s)
-    body = json.dumps({
-        "request_id": req_id, "instance_id": INSTANCE_ID, "chat_id": _current_chat_id(),
-        "requester_id": _current_requester_id(), "parent_request_id": _current_request_id(),
-        "tool": tool, "args": args,
-        "expires_at": deadline,
-    }).encode()
     try:
         if tool in ("send_file", "set_chat_photo", "send_photo"):
-            artifact = json.dumps({"instance_id": INSTANCE_ID, "path": args.get("path", "")}).encode()
-            urllib.request.urlopen(urllib.request.Request(
-                f"{CMDQ}/artifact", data=artifact, headers=_relay_headers("application/json"), method="POST",
-            ), timeout=5)
+            args = {**args, "path": _relay_file_path(str(args.get("path", "")))}
+        body = json.dumps({
+            "request_id": req_id, "instance_id": INSTANCE_ID, "chat_id": _current_chat_id(),
+            "requester_id": _current_requester_id(), "parent_request_id": _current_request_id(),
+            "tool": tool, "args": args,
+            "expires_at": deadline,
+        }).encode()
         urllib.request.urlopen(
             urllib.request.Request(
                 f"{CMDQ}/tool_call", data=body,
