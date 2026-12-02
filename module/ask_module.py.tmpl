@@ -701,6 +701,11 @@ class @@MODULE@@(loader.Module):
                 on_change=self._apply_config,
             ),
             loader.ConfigValue(
+                "video_max_mb", 4096,
+                lambda: _t("cfg_video_max_mb"),
+                validator=loader.validators.Integer(minimum=1),
+            ),
+            loader.ConfigValue(
                 "tailscale_hostname", "",
                 lambda: _t("cfg_tailscale_hostname"),
                 validator=loader.validators.String(),
@@ -1376,6 +1381,41 @@ class @@MODULE@@(loader.Module):
         except Exception:
             return None
 
+    async def _upload_file_to_relay(self, path: str, filename: str):
+        """Stream a local file through the configured relay opener."""
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return None
+
+        def upload():
+            with open(path, "rb") as handle:
+                req = urllib.request.Request(
+                    f"{BACKEND_URL}/upload_stream?filename={urllib.parse.quote(filename, safe='')}",
+                    data=handle,
+                    headers={**_relay_headers("application/octet-stream"), "Content-Length": str(size)},
+                    method="POST",
+                )
+                with RELAY_OPENER.open(req, timeout=300) as response:
+                    return json.loads(response.read())
+
+        try:
+            result = await asyncio.get_running_loop().run_in_executor(None, upload)
+            return result.get("path") if result.get("status") == "ok" else None
+        except urllib.error.HTTPError as error:
+            if error.code not in (404, 405):
+                return None
+            if size > 50 * 1024 * 1024:
+                self._upload_stream_unsupported = path
+                return None
+            try:
+                with open(path, "rb") as handle:
+                    return await self._upload_to_lightrag(handle.read(), filename)
+            except Exception:
+                return None
+        except Exception:
+            return None
+
     async def _view_sticker(self, msg):
         """Downloads a sticker so Claude can actually see it (unlike photos,
         which are deliberately withheld during a history scan -- see
@@ -1516,6 +1556,74 @@ class @@MODULE@@(loader.Module):
     async def _transcribe_video_note(self, data: bytes) -> str:
         return await self._transcribe_video_audio(data, video_note=True)
 
+    async def _transcribe_video_file(self, source: str, workdir: str, duration=None) -> str:
+        """Extract at most two hours of compressed audio and transcribe 10-minute pieces."""
+        deadline = time.monotonic() + 2400
+
+        async def ffmpeg(*args, timeout=600):
+            process = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", *args,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _, stderr = await asyncio.wait_for(
+                    process.communicate(), timeout=min(timeout, max(0.1, deadline - time.monotonic())))
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.communicate()
+                raise
+            return process.returncode, stderr.decode("utf-8", "replace").strip()[:300]
+
+        try:
+            audio = os.path.join(workdir, "audio.ogg")
+            options = ("-i", source, "-t", "7200", "-map", "0:a:0", "-vn",
+                       "-ac", "1", "-ar", "16000")
+            code, detail = await ffmpeg(*options, "-c:a", "libopus", "-b:a", "24k", audio)
+            if code and ("Unknown encoder 'libopus'" in detail or "Encoder (codec opus) not found" in detail):
+                audio = os.path.join(workdir, "audio.mp3")
+                code, detail = await ffmpeg(*options, "-c:a", "libmp3lame", "-b:a", "32k", audio)
+            if code or not os.path.exists(audio):
+                if "matches no streams" in detail:
+                    return _t("video_no_audio")
+                return _t("video_extract_failed", error=detail or "ffmpeg error")
+
+            extension = os.path.splitext(audio)[1]
+            pattern = os.path.join(workdir, "part_%03d" + extension)
+            code, detail = await ffmpeg("-i", audio, "-c", "copy", "-f", "segment",
+                                        "-segment_time", "600", "-reset_timestamps", "1", pattern)
+            if code:
+                return _t("video_extract_failed", error=detail or "ffmpeg error")
+            parts = sorted(name for name in os.listdir(workdir) if name.startswith("part_") and name.endswith(extension))
+            if not parts:
+                return _t("video_extract_failed", error="no audio segments")
+            transcript = []
+            for index, name in enumerate(parts, 1):
+                try:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        transcript.append(_t("video_timeout"))
+                        break
+                    with open(os.path.join(workdir, name), "rb") as handle:
+                        chunk = handle.read()
+                    text = await asyncio.wait_for(
+                        self._transcribe_voice(chunk, filename=name), timeout=min(130, remaining)
+                    )
+                    if text.startswith(_t_prefix("transcript_failed")):
+                        raise ValueError(text)
+                    if text and text != _t("transcript_empty"):
+                        transcript.append(text)
+                except Exception:
+                    transcript.append(_t("video_chunk_failed", number=index))
+            if duration is not None and duration > 7200:
+                transcript.append(_t("video_duration_truncated"))
+            return "\n".join(transcript) or _t("transcript_empty")
+        except FileNotFoundError:
+            return _t("video_no_ffmpeg")
+        except asyncio.TimeoutError:
+            return _t("video_timeout")
+        except Exception as error:
+            return _t("video_failed", error=error)
+
     async def _describe_attachment(self, msg):
         """Returns context text describing msg's OWN media attachment
         (document/photo/video/voice/audio/sticker) -- every file type
@@ -1537,32 +1645,44 @@ class @@MODULE@@(loader.Module):
             video = getattr(msg, "video", None)
             if video:
                 size = getattr(video, "size", None)
-                if size is not None and size > 50 * 1024 * 1024:
+                try:
+                    max_mb = int(self.config["video_max_mb"])
+                except (KeyError, TypeError, ValueError):
+                    max_mb = 4096
+                if size is not None and size > max_mb * 1024 * 1024:
                     mb = f"{size / 1024 / 1024:.6f}".rstrip("0").rstrip(".")
-                    return _t("reply_video_too_large", mb=mb)
+                    return _t("reply_video_too_large", mb=mb, limit=max_mb)
                 attributes = getattr(video, "attributes", None) or []
                 name = next((getattr(attr, "file_name") for attr in attributes
                              if getattr(attr, "file_name", None)), "video.mp4")
                 duration = next((getattr(attr, "duration") for attr in attributes
                                  if getattr(attr, "duration", None) is not None), None)
+                workdir = tempfile.mkdtemp(prefix="jarvis_video_")
                 try:
-                    data = await self._client.download_file(video, bytes)
-                except Exception:
-                    return _t("video_download_failed")
-                if not data:
-                    return _t("video_download_failed")
-                try:
-                    path = await self._upload_to_lightrag(data, name)
-                except Exception:
-                    path = None
-                if not path:
-                    return _t("reply_video_upload_failed", name=name)
-                transcript = await self._transcribe_video_audio(data, video_note=False)
-                if len(transcript) > 6000:
-                    transcript = transcript[:6000] + _t("video_transcript_truncated")
-                return _t("reply_video", name=name, kb=len(data) // 1024,
-                          duration=duration if duration is not None else _t("video_unknown_duration"),
-                          path=path, transcript=transcript)
+                    source = os.path.join(workdir, "video.mp4")
+                    try:
+                        await self._client.download_file(video, file=source)
+                    except Exception:
+                        return _t("video_download_failed")
+                    if not os.path.isfile(source) or not os.path.getsize(source):
+                        return _t("video_download_failed")
+                    try:
+                        path = await self._upload_file_to_relay(source, name)
+                    except Exception:
+                        path = None
+                    if not path:
+                        key = "reply_stream_unsupported" if getattr(self, "_upload_stream_unsupported", None) == source else "reply_video_upload_failed"
+                        return _t(key, name=name)
+                    transcript = await self._transcribe_video_file(source, workdir, duration)
+                    if len(transcript) > 6000:
+                        transcript = transcript[:6000] + _t("video_transcript_truncated")
+                        if duration is not None and duration > 7200:
+                            transcript += "\n" + _t("video_duration_truncated")
+                    return _t("reply_video", name=name, kb=os.path.getsize(source) // 1024,
+                              duration=duration if duration is not None else _t("video_unknown_duration"),
+                              path=path, transcript=transcript)
+                finally:
+                    shutil.rmtree(workdir, ignore_errors=True)
 
             if msg.document:
                 fname = ""
@@ -1586,11 +1706,22 @@ class @@MODULE@@(loader.Module):
                     data = await self._client.download_file(msg.document, bytes)
                     transcript = await self._transcribe_voice(data, filename=fname)
                     return _t("reply_audio_file", name=fname, transcript=transcript)
-                data = await self._client.download_file(msg.document, bytes)
-                path = await self._upload_to_lightrag(data, fname)
-                if path:
-                    return _t("reply_file", path=path)
-                return _t("reply_file_failed", name=fname)
+                workdir = tempfile.mkdtemp(prefix="jarvis_document_")
+                try:
+                    source = os.path.join(workdir, "document")
+                    await self._client.download_file(msg.document, file=source)
+                    if not os.path.isfile(source) or not os.path.getsize(source):
+                        return _t("reply_file_failed", name=fname)
+                    try:
+                        path = await self._upload_file_to_relay(source, fname)
+                    except Exception:
+                        path = None
+                    if path:
+                        return _t("reply_file", path=path)
+                    key = "reply_stream_unsupported" if getattr(self, "_upload_stream_unsupported", None) == source else "reply_file_failed"
+                    return _t(key, name=fname)
+                finally:
+                    shutil.rmtree(workdir, ignore_errors=True)
 
             if msg.photo:
                 data = await self._client.download_file(msg.photo, bytes)
@@ -1644,15 +1775,20 @@ class @@MODULE@@(loader.Module):
                 for attr in getattr(m.document, "attributes", []):
                     if hasattr(attr, "file_name") and getattr(attr, "file_name", "") == filename:
                         ext = filename.split(".")[-1].lower() if "." in filename else ""
-                        if ext not in TEXT_EXTS:
-                            data = await self._client.download_file(m.document, bytes)
-                            path = await self._upload_to_lightrag(data, filename)
-                            return _t("read_file_uploaded", name=filename, path=path) if path else _t("read_file_upload_failed", name=filename)
-                        data = await self._client.download_file(m.document, bytes)
+                        workdir = tempfile.mkdtemp(prefix="jarvis_document_")
                         try:
-                            return data.decode("utf-8", errors="replace")[:10000]
-                        except Exception:
-                            return _t("read_file_binary")
+                            source = os.path.join(workdir, "document")
+                            await self._client.download_file(m.document, file=source)
+                            if ext not in TEXT_EXTS:
+                                path = await self._upload_file_to_relay(source, filename)
+                                if path:
+                                    return _t("read_file_uploaded", name=filename, path=path)
+                                key = "reply_stream_unsupported" if getattr(self, "_upload_stream_unsupported", None) == source else "read_file_upload_failed"
+                                return _t(key, name=filename)
+                            with open(source, "rb") as handle:
+                                return handle.read(40000).decode("utf-8", errors="replace")[:10000]
+                        finally:
+                            shutil.rmtree(workdir, ignore_errors=True)
             return _t("read_file_missing", name=filename)
         except Exception as e:
             return _t("read_file_error", error=e)

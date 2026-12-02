@@ -118,7 +118,7 @@ python3 module/build.py --install  # also copies each module into its product ch
 
 Never edit the generated files — in `dist/` or in the product repositories — change the template and rebuild.
 
-When a request includes a video of up to 50 MB, the module uploads it for the agent and includes an audio transcript and a hint for extracting frames. Larger videos are reported without downloading.
+When a request includes a video, the module downloads it to a temporary file, streams it to the relay for the agent, and includes a transcript of the first two hours of audio in 10-minute segments plus a hint for extracting frames. The `video_max_mb` module setting limits downloads (default 4096 MB); larger videos are reported without downloading. The relay removes uploaded files after its configured retention period (one day by default). Older relays without streaming support can still receive files of up to 50 MB through the legacy upload endpoint.
 
 Module commands (CodexAsk uses the `x` prefix: `.xask`, `.xstop`, …):
 
