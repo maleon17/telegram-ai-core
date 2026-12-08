@@ -352,5 +352,9 @@
  "whoami_mismatch": "das Token gehört zur instance <code>{relay}</code>, hier ist aber <code>{local}</code> gesetzt. Korrigiere instance_id oder das Token.",
  "whoami_ok": "Verbindung steht, relay hat die instance <code>{instance}</code> erkannt.",
  "whoami_proxy_hint": "Der tailnet-Proxy antwortet nicht – siehe <code>.@@X@@asknet tailnet</code>.",
- "whoami_unreachable": "keine Verbindung zum relay: {error}."
+ "whoami_unreachable": "keine Verbindung zum relay: {error}.",
+ "video_download_failed_reason": "[Video konnte nicht heruntergeladen werden: {error}]",
+ "reply_file_failed_reason": "[Anhang konnte nicht heruntergeladen werden: {error}]",
+ "attach_status_loading": "📥 Anhang wird heruntergeladen…",
+ "attach_status_transcribing": "🎙 Audio wird transkribiert…"
 }

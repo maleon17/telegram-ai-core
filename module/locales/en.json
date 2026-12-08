@@ -352,5 +352,9 @@
  "whoami_mismatch": "the token belongs to instance <code>{relay}</code>, but <code>{local}</code> is set here. Fix the instance_id or the token.",
  "whoami_ok": "connected; the relay recognised instance <code>{instance}</code>.",
  "whoami_proxy_hint": "The tailnet proxy does not answer; see <code>.@@X@@asknet tailnet</code>.",
- "whoami_unreachable": "no connection to the relay: {error}."
+ "whoami_unreachable": "no connection to the relay: {error}.",
+ "video_download_failed_reason": "[could not download the video: {error}]",
+ "reply_file_failed_reason": "[could not download the attachment: {error}]",
+ "attach_status_loading": "📥 Downloading attachment…",
+ "attach_status_transcribing": "🎙 Transcribing audio…"
 }

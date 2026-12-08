@@ -352,5 +352,9 @@
  "whoami_mismatch": "токен належить instance <code>{relay}</code>, а тут задано <code>{local}</code>. Виправ instance_id або токен.",
  "whoami_ok": "зв'язок є, relay розпізнав instance <code>{instance}</code>.",
  "whoami_proxy_hint": "Проксі tailnet не відповідає — див. <code>.@@X@@asknet tailnet</code>.",
- "whoami_unreachable": "немає зв'язку з relay: {error}."
+ "whoami_unreachable": "немає зв'язку з relay: {error}.",
+ "video_download_failed_reason": "[не вдалося завантажити відео: {error}]",
+ "reply_file_failed_reason": "[не вдалося завантажити вкладення: {error}]",
+ "attach_status_loading": "📥 Завантажую вкладення…",
+ "attach_status_transcribing": "🎙 Розшифровую звук…"
 }

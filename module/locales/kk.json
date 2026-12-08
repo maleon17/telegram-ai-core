@@ -352,5 +352,9 @@
  "whoami_mismatch": "токен <code>{relay}</code> instance-іне тиесілі, ал мұнда <code>{local}</code> берілген. instance_id-ді немесе токенді түзет.",
  "whoami_ok": "байланыс бар, relay <code>{instance}</code> instance-ін таныды.",
  "whoami_proxy_hint": "tailnet проксиі жауап бермейді — <code>.@@X@@asknet tailnet</code> қара.",
- "whoami_unreachable": "relay-мен байланыс жоқ: {error}."
+ "whoami_unreachable": "relay-мен байланыс жоқ: {error}.",
+ "video_download_failed_reason": "[видеоны жүктеп алу мүмкін болмады: {error}]",
+ "reply_file_failed_reason": "[тіркемені жүктеп алу мүмкін болмады: {error}]",
+ "attach_status_loading": "📥 Тіркемені жүктеп жатырмын…",
+ "attach_status_transcribing": "🎙 Дыбысты мәтінге айналдырып жатырмын…"
 }

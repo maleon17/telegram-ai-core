@@ -73,6 +73,19 @@ def _t_prefix(_key):
     return _t(_key).split("{", 1)[0]
 
 
+def _attachment_error(error):
+    """Short, single-line exception detail for attachment placeholders."""
+    return f"{type(error).__name__}: {' '.join(str(error).split())}"[:120]
+
+
+async def _attachment_status(status, key):
+    if status is not None:
+        try:
+            await status(_t(key))
+        except Exception:
+            pass
+
+
 LANGUAGE_ENDONYMS = {
     "en": "English", "ru": "Русский", "uk": "Українська", "kk": "Қазақша", "de": "Deutsch",
 }
@@ -1624,7 +1637,7 @@ class @@MODULE@@(loader.Module):
         except Exception as error:
             return _t("video_failed", error=error)
 
-    async def _describe_attachment(self, msg):
+    async def _describe_attachment(self, msg, status=None):
         """Returns context text describing msg's OWN media attachment
         (document/photo/video/voice/audio/sticker) -- every file type
         (text included) is downloaded and uploaded to lightrag up front,
@@ -1661,9 +1674,11 @@ class @@MODULE@@(loader.Module):
                 try:
                     source = os.path.join(workdir, "video.mp4")
                     try:
+                        await _attachment_status(status, "attach_status_loading")
                         await self._client.download_file(video, file=source)
-                    except Exception:
-                        return _t("video_download_failed")
+                    except Exception as error:
+                        logging.warning("video download failed for msg %s: %s: %s", getattr(msg, "id", None), type(error).__name__, error)
+                        return _t("video_download_failed_reason", error=_attachment_error(error))
                     if not os.path.isfile(source) or not os.path.getsize(source):
                         return _t("video_download_failed")
                     try:
@@ -1673,6 +1688,7 @@ class @@MODULE@@(loader.Module):
                     if not path:
                         key = "reply_stream_unsupported" if getattr(self, "_upload_stream_unsupported", None) == source else "reply_video_upload_failed"
                         return _t(key, name=name)
+                    await _attachment_status(status, "attach_status_transcribing")
                     transcript = await self._transcribe_video_file(source, workdir, duration)
                     if len(transcript) > 6000:
                         transcript = transcript[:6000] + _t("video_transcript_truncated")
@@ -1703,13 +1719,23 @@ class @@MODULE@@(loader.Module):
                 # which attributes Telegram attached.
                 mime = getattr(msg.document, "mime_type", "") or ""
                 if mime.startswith("audio/"):
-                    data = await self._client.download_file(msg.document, bytes)
+                    try:
+                        await _attachment_status(status, "attach_status_loading")
+                        data = await self._client.download_file(msg.document, bytes)
+                    except Exception as error:
+                        logging.warning("audio document download failed for msg %s: %s: %s", getattr(msg, "id", None), type(error).__name__, error)
+                        return _t("reply_file_failed_reason", error=_attachment_error(error))
                     transcript = await self._transcribe_voice(data, filename=fname)
                     return _t("reply_audio_file", name=fname, transcript=transcript)
                 workdir = tempfile.mkdtemp(prefix="jarvis_document_")
                 try:
                     source = os.path.join(workdir, "document")
-                    await self._client.download_file(msg.document, file=source)
+                    try:
+                        await _attachment_status(status, "attach_status_loading")
+                        await self._client.download_file(msg.document, file=source)
+                    except Exception as error:
+                        logging.warning("document download failed for msg %s: %s: %s", getattr(msg, "id", None), type(error).__name__, error)
+                        return _t("reply_file_failed_reason", error=_attachment_error(error))
                     if not os.path.isfile(source) or not os.path.getsize(source):
                         return _t("reply_file_failed", name=fname)
                     try:
@@ -1724,6 +1750,7 @@ class @@MODULE@@(loader.Module):
                     shutil.rmtree(workdir, ignore_errors=True)
 
             if msg.photo:
+                await _attachment_status(status, "attach_status_loading")
                 data = await self._client.download_file(msg.photo, bytes)
                 path = await self._upload_to_lightrag(data, "photo.jpg")
                 if path:
@@ -1731,15 +1758,26 @@ class @@MODULE@@(loader.Module):
                 return _t("reply_image_failed")
 
             if msg.video_note:
+                await _attachment_status(status, "attach_status_loading")
                 data = await self._client.download_file(msg.video_note, bytes)
                 transcript = await self._transcribe_video_note(data)
                 return _t("reply_video_note", transcript=transcript)
             if msg.voice:
-                data = await self._client.download_file(msg.voice, bytes)
+                try:
+                    await _attachment_status(status, "attach_status_loading")
+                    data = await self._client.download_file(msg.voice, bytes)
+                except Exception as error:
+                    logging.warning("voice download failed for msg %s: %s: %s", getattr(msg, "id", None), type(error).__name__, error)
+                    return _t("reply_file_failed_reason", error=_attachment_error(error))
                 transcript = await self._transcribe_voice(data)
                 return _t("reply_voice", transcript=transcript)
             if msg.audio:
-                data = await self._client.download_file(msg.audio, bytes)
+                try:
+                    await _attachment_status(status, "attach_status_loading")
+                    data = await self._client.download_file(msg.audio, bytes)
+                except Exception as error:
+                    logging.warning("audio download failed for msg %s: %s: %s", getattr(msg, "id", None), type(error).__name__, error)
+                    return _t("reply_file_failed_reason", error=_attachment_error(error))
                 fname = getattr(msg.audio, "title", None) or "audio.mp3"
                 transcript = await self._transcribe_voice(data, filename=fname)
                 return _t("reply_audio", name=fname, transcript=transcript)
@@ -1748,11 +1786,12 @@ class @@MODULE@@(loader.Module):
                 if path:
                     return _t("reply_sticker", path=path)
                 return _t("reply_sticker_failed")
-        except Exception:
-            pass
+        except Exception as error:
+            logging.warning("attachment failed for msg %s: %s: %s", getattr(msg, "id", None), type(error).__name__, error)
+            return _t("reply_file_failed_reason", error=_attachment_error(error))
         return None
 
-    async def _get_reply_file(self, message):
+    async def _get_reply_file(self, message, status=None):
         """Same as _describe_attachment, but for whatever `message` is a
         REPLY to, not its own attachment."""
         rid = getattr(message, "reply_to_msg_id", None)
@@ -1760,11 +1799,12 @@ class @@MODULE@@(loader.Module):
             return None
         try:
             msgs = await self._client.get_messages(message.chat_id, ids=[rid])
-            if not msgs:
-                return None
-            return await self._describe_attachment(msgs[0])
-        except Exception:
+        except Exception as error:
+            logging.warning("reply lookup failed for msg %s (reply %s): %s: %s", getattr(message, "id", None), rid, type(error).__name__, error)
             return None
+        if not msgs:
+            return None
+        return await self._describe_attachment(msgs[0], status=status)
 
     async def _read_file_from_chat(self, chat_id, filename):
         try:
@@ -5080,7 +5120,9 @@ class @@MODULE@@(loader.Module):
             # other or both; only a genuinely uncaptioned text reply has no
             # file to fetch, and _get_reply_file already returns None for
             # that (msg has no document/photo/etc to match).
-            reply_file = await self._get_reply_file(message)
+            reply_file = await self._get_reply_file(
+                message, status=lambda text: self._safe_edit(work_message, text)
+            )
             chat_history, is_delta, pending_anchor = await self._get_chat_history_delta(message)
 
             # Time is otherwise completely outside Claude's context -- a

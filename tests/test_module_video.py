@@ -88,6 +88,105 @@ def test_video_download_uses_path_and_uploads_stream(monkeypatch, module, factor
     bot._transcribe_voice.assert_awaited_once_with(b"part 0", filename="part_000.ogg")
 
 
+@pytest.mark.parametrize("module,factory", [
+    (claude_ask, make_claude), (codex_ask, make_codex),
+])
+@pytest.mark.parametrize("kind", ["video", "document", "audio_document", "voice", "audio"])
+def test_attachment_download_failure_has_reason_and_log(monkeypatch, caplog, module, factory, kind):
+    monkeypatch.setattr(module, "LANG", "en")
+    bot = factory()
+    bot._client = SimpleNamespace(download_file=AsyncMock(side_effect=OSError("broken\nconnection")))
+    msg = message(video=kind == "video", mime="audio/ogg" if kind == "audio_document" else "application/pdf")
+    msg.id = 314
+    if kind in ("voice", "audio"):
+        msg.document = None
+        setattr(msg, kind, SimpleNamespace(title="sound.ogg"))
+
+    with caplog.at_level("WARNING"):
+        result = run(bot._describe_attachment(msg))
+
+    assert "OSError: broken connection" in result
+    assert "\n" not in result
+    assert "314" in caplog.text and "OSError: broken" in caplog.text
+
+
+@pytest.mark.parametrize("module,factory", [
+    (claude_ask, make_claude), (codex_ask, make_codex),
+])
+def test_reply_lookup_failure_has_reason_and_log(monkeypatch, caplog, module, factory):
+    monkeypatch.setattr(module, "LANG", "en")
+    bot = factory()
+    bot._client = SimpleNamespace(get_messages=AsyncMock(side_effect=RuntimeError("lookup failed")))
+    msg = SimpleNamespace(id=42, reply_to_msg_id=314, chat_id=1)
+    with caplog.at_level("WARNING"):
+        result = run(bot._get_reply_file(msg))
+    assert result is None
+    assert "42" in caplog.text and "314" in caplog.text
+    assert "RuntimeError: lookup failed" in caplog.text
+
+
+@pytest.mark.parametrize("module,factory", [
+    (claude_ask, make_claude), (codex_ask, make_codex),
+])
+def test_video_status_order_and_status_failure(monkeypatch, module, factory):
+    monkeypatch.setattr(module, "LANG", "en")
+    bot = factory()
+    events = []
+
+    async def download(media, file):
+        events.append("download")
+        Path(file).write_bytes(b"video")
+
+    async def transcribe(*args):
+        events.append("transcribe")
+        return "words"
+
+    async def status(text):
+        events.append(text)
+        raise RuntimeError("edit failed")
+
+    bot._client = SimpleNamespace(download_file=AsyncMock(side_effect=download))
+    bot._upload_file_to_relay = AsyncMock(return_value="/remote/video")
+    bot._transcribe_video_file = AsyncMock(side_effect=transcribe)
+    result = run(bot._describe_attachment(message(), status=status))
+    assert "words" in result
+    assert events == [module._t("attach_status_loading"), "download",
+                      module._t("attach_status_transcribing"), "transcribe"]
+
+
+@pytest.mark.parametrize("kind", ["document", "audio_document", "voice", "photo"])
+def test_nonvideo_loading_status_survives_edit_failure(monkeypatch, kind):
+    monkeypatch.setattr(claude_ask, "LANG", "en")
+    bot = make_claude()
+    msg = message(video=False, mime="audio/ogg" if kind == "audio_document" else "application/pdf")
+    if kind == "voice":
+        msg.document = None
+        msg.voice = SimpleNamespace()
+    elif kind == "photo":
+        msg.document = None
+        msg.photo = SimpleNamespace()
+    events = []
+
+    async def status(text):
+        events.append("status")
+        assert text == claude_ask._t("attach_status_loading")
+        raise RuntimeError("edit failed")
+
+    async def download(media, destination=None, *, file=None):
+        events.append("download")
+        destination = file if file is not None else destination
+        if destination is bytes:
+            return b"content"
+        Path(destination).write_bytes(b"content")
+
+    bot._client = SimpleNamespace(download_file=AsyncMock(side_effect=download))
+    bot._upload_file_to_relay = AsyncMock(return_value="/remote/file")
+    bot._upload_to_lightrag = AsyncMock(return_value="/remote/photo")
+    bot._transcribe_voice = AsyncMock(return_value="words")
+    result = run(bot._describe_attachment(msg, status=status))
+    assert result and events == ["status", "download"]
+
+
 class Response:
     def __init__(self, result):
         self.result = result
