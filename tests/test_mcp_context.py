@@ -183,3 +183,28 @@ def test_relay_file_path_uploads_a_file_the_relay_cannot_read(monkeypatch, tmp_p
         assert seen["body"] == b"payload"
     finally:
         server.shutdown()
+
+
+def test_trigger_mcp_wrappers_forward_scope(monkeypatch, tmp_path):
+    module = load_mcp(monkeypatch, tmp_path)
+    seen = []
+    monkeypatch.setattr(module, "_call_tool", lambda tool, args: seen.append((tool, args)) or "ok")
+    module.list_triggers(scope="global")
+    module.register_trigger({"kind": "any"}, scope="here")
+    module.edit_trigger("sample", {"label": "changed"}, scope="global")
+    module.remove_trigger("sample", scope="global")
+    assert [args["scope"] for _, args in seen] == ["global", "here", "global", "global"]
+
+
+def test_trigger_scope_locales_and_persona_templates():
+    import json
+    keys = {"trig_hidden", "trig_bad_scope", "trig_use_global", "trig_more_chars",
+            "trig_more_words", "trig_hidden_skipped", "trig_field_instruction",
+            "trig_field_verify", "trig_field_reply_text", "trig_field_template",
+            "trig_field_include_chat_context", "trig_field_as_bot"}
+    for lang in ("en", "ru", "uk", "de", "kk"):
+        locale = json.loads((ROOT / "module" / "locales" / f"{lang}.json").read_text())
+        assert keys <= locale.keys()
+        name = "default.md.example" if lang == "en" else f"default.{lang}.md.example"
+        for repo in ("claude-jarvis", "codex-jarvis"):
+            assert "scope=here" in (ROOT.parent / repo / "personas" / name).read_text()

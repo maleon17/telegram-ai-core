@@ -761,3 +761,76 @@ def test_non_owner_cannot_list_all_or_another_chat():
             OWNER_ID, CURRENT_CHAT_ID, tool="list_triggers", args={"chat": "all"}
         )
     )
+
+
+def test_trigger_scope_visibility_limits_and_foreign_chat():
+    words = [f"word{i}" for i in range(45)]
+    item = trigger("scope-item", value=words, instruction="I" * 650,
+                   verify="check", reply_text="R" * 320, template="T" * 310,
+                   only_senders=["@sender"], trusted_senders=["@trusted"],
+                   confirm_users=["@confirmer"], target="@destination",
+                   allowed_tools=["web_search"], as_bot=True)
+    bot = make_module({CURRENT_CHAT_ID: [item], OTHER_CHAT_ID: [dict(item, id="other-item")]})
+    bot._chat_label = AsyncMock(return_value="sample chat")
+    bot._resolve_any_chat_target = AsyncMock(side_effect=lambda chat, current: int(chat) if str(chat) == OTHER_CHAT_ID else int(current))
+    non_owner = run_async(bot._list_triggers("", CURRENT_CHAT_ID))
+    assert "I" * 10 not in non_owner and "R" * 10 not in non_owner and "T" * 10 not in non_owner and "🔒" in non_owner
+    assert "scope-item" in non_owner and "web_search" in non_owner and "word39" in non_owner
+    here = run_async(bot._list_triggers("", CURRENT_CHAT_ID, owner=True))
+    assert "I" * 600 in here and "I" * 601 not in here
+    assert "@sender" in here and "@destination" in here
+    assert "check" in here and "R" * 300 in here and "T" * 300 in here
+    assert "word39" in here and "word40" not in here and "ещё 5" in here
+    assert "web_search" in here and "as_bot" in here or "от бота" in here
+    for chat, scope in (("", "global"), ("all", ""), ("everywhere", ""), ("все", ""), (OTHER_CHAT_ID, "")):
+        global_result = run_async(bot._list_triggers(chat, CURRENT_CHAT_ID, scope))
+        assert global_result.count("- id=") == 2
+        assert "@sender" not in global_result and "@trusted" not in global_result
+        assert "@confirmer" not in global_result and "@destination" not in global_result
+        assert "I" * 10 not in global_result and "🔒" in global_result
+        assert "web_search" in global_result and "word39" in global_result
+    assert "scope" in run_async(bot._list_triggers("", CURRENT_CHAT_ID, "wrong"))
+    assert run_async(bot._trigger_scope("", "all", CURRENT_CHAT_ID))[:2] == ("global", int(CURRENT_CHAT_ID))
+    item["value"] = ["x" * 25] * 45
+    limited = run_async(bot._list_triggers("", CURRENT_CHAT_ID, owner=True))
+    assert "x" * 625 not in limited and "ещё" in limited
+
+
+def test_trigger_scope_authorization_and_hidden_update():
+    item = trigger("scope-item", only_senders=["@sender"], target="@destination")
+    bot = make_module({CURRENT_CHAT_ID: [item], OTHER_CHAT_ID: [trigger("other-item")]})
+    bot._chat_label = AsyncMock(return_value="sample chat")
+    for tool in ("list_triggers", "edit_trigger", "remove_trigger", "register_trigger"):
+        assert not run_async(bot._tool_request_is_authorized(
+            "not-owner", CURRENT_CHAT_ID, tool=tool, args={"scope": "global", "chat": ""},
+        ))
+    assert run_async(bot._tool_request_is_authorized(
+        "not-owner", CURRENT_CHAT_ID, tool="list_triggers", args={"scope": "here", "chat": ""},
+    ))
+    for language in ("en", "ru", "uk", "de", "kk"):
+        hidden = bot._get_triggers()  # The placeholder comes from each shipped locale.
+        placeholder = __import__("sys").modules[bot.__class__.__module__]._LOCALES[language]["trig_hidden"]
+        result = run_async(bot._edit_trigger_action(
+            "scope-item", {"instruction": "  " + placeholder + "  ", "label": language},
+            "", CURRENT_CHAT_ID, OWNER_ID,
+        ))
+        assert "instruction" in result and "🔒" not in bot.db.triggers[CURRENT_CHAT_ID][0]["instruction"]
+    hint = run_async(bot._edit_trigger_action("other-item", {"label": "x"}, "", CURRENT_CHAT_ID, OWNER_ID))
+    assert "scope=global" in hint
+    hint = run_async(bot._remove_trigger_action("other-item", "", CURRENT_CHAT_ID, OWNER_ID))
+    assert "scope=global" in hint
+
+
+def test_owner_global_scope_finds_foreign_trigger_for_edit_and_remove():
+    bot = make_module({OTHER_CHAT_ID: [trigger("foreign-item", label="before")]})
+    bot._chat_label = AsyncMock(return_value="other chat")
+    result = run_async(bot._edit_trigger_action(
+        "foreign-item", {"label": "after"}, "", CURRENT_CHAT_ID, OWNER_ID, "global",
+    ))
+    assert "foreign-item" in result
+    assert bot.db.triggers[OTHER_CHAT_ID][0]["label"] == "after"
+    result = run_async(bot._remove_trigger_action(
+        "foreign-item", "", CURRENT_CHAT_ID, OWNER_ID, "global",
+    ))
+    assert "foreign-item" in result
+    assert OTHER_CHAT_ID not in bot.db.triggers

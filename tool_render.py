@@ -458,9 +458,10 @@ def render_view(name, tool_input, language='en', context=None):
         for i,spec in enumerate(specs):
             if len(specs)>1: v.quote.append(f'{i+1}.')
             v.quote.extend(_trigger_lines(spec,lang,context))
+        if str(data.get('scope') or '').strip().lower()=='global': v.quote.append(w['all_chats'])
     elif tail=='edit_trigger': v.quote=_trigger_lines(data.get('updates'),lang,context)
     elif tail=='remove_trigger': v.quote=[_safe(data.get('trigger_id',''))]
-    elif tail=='list_triggers': v.quote=[w['all_chats'] if data.get('chat')=='all' else _chat(data.get('chat'),context,lang)]
+    elif tail=='list_triggers': v.quote=[w['all_chats'] if str(data.get('scope') or '').strip().lower()=='global' or str(data.get('chat') or '').strip().lower() in ('all','everywhere','все','везде','всех','любой','любые') else _chat(data.get('chat'),context,lang)]
     elif tail in ('send_message','send_message_as_bot'):
         n=len(str(data.get('text',''))); v.quote=[_chat(data.get('target',data.get('chat')),context,lang),f'{n} {plural(n,"characters",lang)}']
     elif tail in ('send_file','send_photo','create_file','set_chat_photo'):
@@ -486,6 +487,8 @@ def render_view(name, tool_input, language='en', context=None):
     elif tail in _SERVICE_TITLES: pass
     else:
         v.quote=[f'{_safe(k,50)}={"***" if any(s in str(k).lower() for s in _SENSITIVE_KEYS+_PRIVATE_KEYS) else _safe(val,60)}' for k,val in list(data.items())[:3]]
+    if tail in ('edit_trigger','remove_trigger') and str(data.get('scope') or '').strip().lower()=='global':
+        v.quote.append(w['all_chats'])
     v.quote=[x for x in v.quote if x]; v.expandable=len(v.quote)>3 or len('\n'.join(v.quote))>250
     return v
 

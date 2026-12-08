@@ -427,8 +427,9 @@ def list_chat_members(chat: str = "") -> str:
 
 
 @mcp.tool()
-def register_trigger(specs: list[dict] | dict, chat: str = "") -> str:
-    """Завести автоматическое правило на входящие сообщения в чате. chat --
+def register_trigger(specs: list[dict] | dict, chat: str = "", scope: str = "") -> str:
+    """ scope=here (по умолчанию) — только текущий чат, полный вид (инструкцию, reply_text и template видит только владелец); scope=global — все чаты, инструкция, списки отправителей и target скрыты как «текст скрыт 🔒». chat="all" означает global. Не подставляй скрытые значения обратно в updates.
+    Завести автоматическое правило на входящие сообщения в чате. chat --
     пусто/'this' = текущий чат. specs -- один объект или список объектов
     (регистрирует сразу несколько триггеров одним вызовом), каждый вида
     {"kind": "keyword"|"link"|"button"|"semantic"|"any", "value": ...,
@@ -565,23 +566,24 @@ def register_trigger(specs: list[dict] | dict, chat: str = "") -> str:
     ответят", если это не сделано по-настоящему. Когда дело закрыто,
     вызови remove_trigger на этот же id."""
     return _call_tool(
-        "register_trigger", {"specs": specs, "chat": chat, "anchor_msg_id": _current_exclude_msg_id()},
+        "register_trigger", {"specs": specs, "chat": chat, "scope": scope, "anchor_msg_id": _current_exclude_msg_id()},
     )
 
 
 @mcp.tool()
-def remove_trigger(trigger_id: str, chat: str = "") -> str:
-    """Удалить ранее зарегистрированный триггер по его id (см.
+def remove_trigger(trigger_id: str, chat: str = "", scope: str = "") -> str:
+    """ scope=here (по умолчанию) — только текущий чат, полный вид (инструкцию, reply_text и template видит только владелец); scope=global — все чаты, инструкция, списки отправителей и target скрыты как «текст скрыт 🔒». chat="all" означает global. Не подставляй скрытые значения обратно в updates.
+    Удалить ранее зарегистрированный триггер по его id (см.
     list_triggers). chat -- пусто/'this' = текущий чат; можно указать
     конкретный чат (id/@username/точное название), где живёт триггер.
-    Для ВЛАДЕЛЬЦА пустой chat дополнительно означает "найти этот id в
-    любом чате" -- называть чат не обязательно."""
-    return _call_tool("remove_trigger", {"trigger_id": trigger_id, "chat": chat})
+    Для поиска id в другом чате владельцу нужен scope=global."""
+    return _call_tool("remove_trigger", {"trigger_id": trigger_id, "chat": chat, "scope": scope})
 
 
 @mcp.tool()
-def edit_trigger(trigger_id: str, updates: dict, chat: str = "") -> str:
-    """Изменить ранее зарегистрированный триггер БЕЗ remove_trigger+
+def edit_trigger(trigger_id: str, updates: dict, chat: str = "", scope: str = "") -> str:
+    """ scope=here (по умолчанию) — только текущий чат, полный вид (инструкцию, reply_text и template видит только владелец); scope=global — все чаты, инструкция, списки отправителей и target скрыты как «текст скрыт 🔒». chat="all" означает global. Не подставляй скрытые значения обратно в updates.
+    Изменить ранее зарегистрированный триггер БЕЗ remove_trigger+
     register_trigger -- используй это по умолчанию для любой правки
     существующего триггера (поменять слово в value, включить/выключить
     verify, поменять action/target/template и т.п.), а не пересоздание.
@@ -594,20 +596,21 @@ def edit_trigger(trigger_id: str, updates: dict, chat: str = "") -> str:
     {"verify": null} снимет verify-условие). id/чат триггера и (для
     action=agent) origin_chat_id/origin_msg_id сохраняются как есть.
     chat -- пусто/'this' = текущий чат, либо конкретный чат, где живёт
-    триггер; для ВЛАДЕЛЬЦА пустой chat = "найти id в любом чате".
+    триггер; для поиска id в другом чате владельцу нужен scope=global.
     Осторожно: если меняешь value, но не даёшь новый label -- старый
     label не пересчитывается автоматически, задай его явно, если он
     перестал описывать новое условие."""
-    return _call_tool("edit_trigger", {"trigger_id": trigger_id, "updates": updates, "chat": chat})
+    return _call_tool("edit_trigger", {"trigger_id": trigger_id, "updates": updates, "chat": chat, "scope": scope})
 
 
 @mcp.tool()
-def list_triggers(chat: str = "") -> str:
-    """Показать активные автоматические триггеры. chat -- пусто/'this' =
+def list_triggers(chat: str = "", scope: str = "") -> str:
+    """ scope=here (по умолчанию) — только текущий чат, полный вид (инструкцию, reply_text и template видит только владелец); scope=global — все чаты, инструкция, списки отправителей и target скрыты как «текст скрыт 🔒». chat="all" означает global. Не подставляй скрытые значения обратно в updates.
+    Показать активные автоматические триггеры. chat -- пусто/'this' =
     ТЕКУЩИЙ чат (та же конвенция, что у register_trigger/edit_trigger),
     иначе конкретный чат (id/@username/точное название). Чтобы увидеть
     триггеры СРАЗУ ВО ВСЕХ чатах -- передай ИМЕННО "all" (не пусто)."""
-    return _call_tool("list_triggers", {"chat": chat})
+    return _call_tool("list_triggers", {"chat": chat, "scope": scope})
 
 
 @mcp.tool()

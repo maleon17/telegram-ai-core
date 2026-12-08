@@ -268,3 +268,8 @@ def test_structured_every_named_tool_has_localized_title(name):
     assert view.title
     assert not view.title.endswith(name), name
     assert '<b>' in render.to_html(view)
+
+
+def test_trigger_scope_call_plate():
+    assert "все чаты" in render.render_view("list_triggers", {"scope": "global"}, "ru").quote[0]
+    assert "все чаты" in " ".join(render.render_view("edit_trigger", {"trigger_id": "sample", "updates": {}, "scope": "global"}, "ru").quote)
