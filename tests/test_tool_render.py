@@ -52,8 +52,7 @@ def test_unknown_masks_and_truncates():
 
 
 @pytest.mark.parametrize("name", [
-    "Read", "read_history", "search_chat", "list_chat_members", "resolve_person",
-    "view_attachment", "list_triggers", "forward_message", "mcp__x__sql_select",
+    "mcp__x__sql_select",
     "mcp__x__db_read", "mcp__x__query", "mcp__lightrag__search", "memory_get", "ispro_lookup",
 ])
 def test_hidden_results(name):
@@ -66,15 +65,15 @@ def test_hidden_results(name):
 def test_mcp_status_and_errors():
     name = "mcp__telegram_actions__send_message"
     assert render.render_tool_result(name, {}, "Sent", False, "en") == [("✅ done", "Sent")]
-    assert render.render_tool_result(name, {}, "x" * 161, False, "en") == [("✅ done · 161 chars", "")]
+    assert render.render_tool_result(name, {}, "x" * 201, False, "en") == [("✅ done · 201 chars", "")]
     assert render.render_tool_result(name, {}, "bad", True, "en") == [("❌ error", "bad")]
-    assert render.render_tool_result("read_history", {}, "SECRET", True, "en") == [("❌ error", "")]
+    assert render.render_tool_result("read_history", {}, "SECRET", True, "en") == [("❌ error: SECRET", "")]
 
 
-@pytest.mark.parametrize("language,word", [("de", "fertig"), ("en", "done"), ("kk", "дайын"),
-                                            ("ru", "готово"), ("uk", "готово"), ("zz", "done")])
+@pytest.mark.parametrize("language,word", [("de", "gelesen"), ("en", "read"), ("kk", "оқылды"),
+                                            ("ru", "прочитано"), ("uk", "прочитано"), ("zz", "read")])
 def test_languages(language, word):
-    assert render.render_tool_result("read_history", {}, "secret", False, language)[0][0].startswith("✅ " + word + " · ")
+    assert render.render_tool_result("read_history", {}, "secret", False, language)[0][0] == "✅ " + word + " 0"
 
 
 def test_safe_fallback(monkeypatch):
@@ -178,8 +177,10 @@ def test_non_secret_strings_preserved(sample):
 def test_hinted_names_and_short_argument_names():
     context={'visible_text':'Ян Al', 'name_hints':{'123':'Марина','456':'@hidden','789':'+380501234567'}}
     assert render._visible_name('123',context,'ru') == 'Марина'
-    for value in ('456','789','Ян','Al','@username','123456789'):
+    for value in ('456','789','@username','123456789'):
         assert render._visible_name(value,context,'ru') == 'пользователь'
+    assert render._visible_name('Ян',{},'ru') == 'Ян'
+    assert render._visible_name('Al',{},'ru') == 'Al'
 
 
 def test_read_relay_upload_basename():

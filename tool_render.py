@@ -21,8 +21,7 @@ _MORE = {
     "ru": ("человек", "участников", "фото", "документ", "текст", "триггер"),
     "uk": ("людей", "учасників", "фото", "документ", "текст", "тригер"),
 }
-_HIDDEN = {"read_history", "search_chat", "list_chat_members", "resolve_person",
-           "view_attachment", "list_triggers", "forward_message", "Read"}
+_HIDDEN = set()
 _HIDDEN_PARTS = ("sql", "db", "query", "lightrag", "memory", "ispro")
 _UNCHANGED = {"Bash", "WebFetch", "Write",
               "Edit", "TodoWrite", "Task", "Agent", "Skill"}
@@ -164,17 +163,17 @@ def _result(name, tool_input, result_text, is_error, language):
     words = _LEGACY_WORDS.get(language, _LEGACY_WORDS["en"])
     value = str(result_text or "")
     if is_error:
-        return [(f"❌ {words[1]}", "" if hidden or len(value) >= 120 else _one(value))]
-    if hidden or len(value) > 160:
+        return [(f"❌ {words[1]}", "" if hidden or len(value) >= 120 else _clip(value,120))]
+    if hidden or len(value) > 200:
         return [(f"✅ {words[0]} · {len(value)} {words[2]}", "")]
-    return [(f"✅ {words[0]}", _one(value))]
+    return [(f"✅ {words[0]}", _clip(value,200))]
 
 
 def render_tool_result(name, tool_input, result_text, is_error, language):
     """Return replacement result blocks, or None for the caller's legacy rendering."""
     try:
-        if _tail(name) in ('WebSearch','Grep','Glob'):
-            view=apply_result(render_view(name,tool_input,language),name,result_text,is_error,language)
+        if _tail(name) in ('WebSearch','Grep','Glob','read_history','search_chat','Read','resolve_person','list_chat_members','list_triggers','view_attachment','register_trigger','edit_trigger','remove_trigger'):
+            view=apply_result(render_view(name,tool_input,language),name,result_text,is_error,language,tool_input=tool_input)
             return [(view.result, '')]
         return _result(name, tool_input, result_text, is_error, language)
     except Exception:
@@ -265,6 +264,10 @@ for _lang in _L10N:
 
 _WORDS = _L10N
 
+for _lang, _word in {"en": "access denied", "de": "Zugriff verweigert", "kk": "қолжетімсіз",
+                     "ru": "доступ закрыт", "uk": "доступ закрито"}.items():
+    _L10N[_lang]["denied"] = _word
+
 def plural(n, key, language):
     forms = _L10N.get(language, _L10N['en'])[key]
     if len(forms) == 1: return forms[0]
@@ -353,12 +356,11 @@ def parse_grep_paths(text):
 
 def _visible_name(value, context, language):
     words = _L10N.get(language, _L10N['en'])
-    visible = str((context or {}).get('visible_text', ''))
     hints = (context or {}).get('name_hints', {}) or {}
     hinted = isinstance(hints, dict) and str(value) in hints
     candidate = hints[str(value)] if hinted else value
     candidate = str(candidate or '')
-    if candidate and not candidate.startswith('@') and not candidate.isdigit() and not re.fullmatch(r'\+?\d[\d\s()-]{5,}',candidate) and (hinted or len(candidate) >= 3 and candidate.casefold() in visible.casefold()):
+    if candidate and not candidate.startswith('@') and not candidate.isdigit() and not re.fullmatch(r'\+?\d[\d\s()-]{5,}',candidate):
         return _safe(candidate, 80)
     return words['user']
 
@@ -489,23 +491,136 @@ def render_view(name, tool_input, language='en', context=None):
 
 def render_result_line(name, tool_input=None, result_text='', is_error=False, language='en'):
     lang=language if language in _L10N else 'en'; w=_L10N[lang]; tail=_tail(str(name)); value=str(result_text or '')
-    hidden=tail in _HIDDEN or any(p in str(name).lower() for p in _HIDDEN_PARTS)
+    hidden=any(p in str(name).lower() for p in _HIDDEN_PARTS)
     if is_error: return '❌ '+w['error']+((': '+_safe(value,120)) if value and not hidden else '')
     if tail in ('read_history','search_chat'):
         n=len(re.findall(r'\[id=',value)); return f'✅ {w["read" if tail=="read_history" else "found"]} {n}'
     if tail=='register_trigger':
         specs=(tool_input or {}).get('specs',[]) if isinstance(tool_input,dict) else []
-        return f'✅ {w["created"]} {len(specs) if isinstance(specs,list) else 1}'
+        count=len(specs) if isinstance(specs,list) and specs else (1 if specs or re.search(r'\bid=',value) else 0)
+        return f'✅ {w["created"]} {count}'
     if tail=='edit_trigger': return '✅ '+w['changed']
     if tail=='remove_trigger': return '✅ '+w['removed']
-    if tail=='list_triggers':
-        match=re.search(r'\b(?:count|total)\s*[:=]\s*(\d+)',value,re.I)
-        return f'✅ {w["found"]} {match.group(1)}' if match else '✅ '+w['done']
+    if tail=='list_triggers': return f'✅ {w["found"]} {len(re.findall(r"(?m)^- id=",value))}'
+    if tail in ('resolve_person','list_chat_members'): return f'✅ {w["found"]} {len(_people(value))}'
+    if tail=='Read': return f'✅ {len(value.splitlines())} {plural(len(value.splitlines()),"lines",lang)}'
     return '✅ '+w['done']
 
-def apply_result(view, name, result_text='', is_error=False, language='en', *, results=None):
+_RESULT_WORDS = {
+    'en': ('text hidden 🔒', '… {n} more'), 'de': ('Text verborgen 🔒', '… noch {n}'),
+    'kk': ('мәтін жасырылды 🔒', '… тағы {n}'), 'ru': ('текст скрыт 🔒', '… ещё {n}'),
+    'uk': ('текст приховано 🔒', '… ще {n}'),
+}
+for _lang, (_hidden_text, _more_text) in _RESULT_WORDS.items():
+    _L10N[_lang].update(hidden_text=_hidden_text, more_text=_more_text)
+
+def _clip(value, limit):
+    value = mask_secrets(_one(value))
+    value = re.sub(r'(?<!\w)@\w+\b', '***', value)
+    value = re.sub(r'(?<!\w)\+?\d[\d() -]{7,}\d\b', '***', value)
+    value = re.sub(r'\b(?:user_id|sender_id|person_id)\s*[:=]\s*\d+\b', '***', value, flags=re.I)
+    return value[:limit - 1] + '…' if len(value) > limit else value
+
+def _other_chat(tool_input):
+    chat = tool_input.get('chat', '') if isinstance(tool_input, dict) else ''
+    return str(chat or '').strip().lower() not in ('', 'this', 'current')
+
+def _history_rows(value):
+    rows = []
+    for line in str(value or '').splitlines():
+        match = re.match(r'^\[id=\d+\b([^\]]*)\]:?\s*(.*)$', line)
+        if match:
+            header, body = match.groups()
+            time = re.search(r'\b\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?\s+\d{1,2}:\d{2}\b|\b\d{1,2}:\d{2}\b', header)
+            name = re.search(r'\bname=([^,\]]+)', header)
+            rows.append([time.group() if time else '', name.group(1).strip() if name else '', body])
+        elif rows: rows[-1][2] += ' ' + line.strip()
+    # Messages the userbot itself sent are stored with Telegram HTML markup: show them as plain text.
+    for row in rows:
+        row[2] = re.sub(r'\s+', ' ', re.sub(r'</?(?:p|b|i|u|s|em|strong|code|pre|a|br|blockquote|tg-spoiler)\b[^>]{0,200}>', ' ', row[2])).strip()
+    return rows
+
+def _people(value):
+    rows = []
+    for line in str(value or '').splitlines():
+        name = re.search(r'\b(?:name|Name|имя|ім.я|аты)\s*[:=]\s*([^,\]\n]+)', line)
+        if name: candidate = name.group(1).strip()
+        elif re.match(r'^\s*[-•]\s*', line):
+            candidate = re.sub(r'^\s*[-•]\s*', '', line)
+            candidate = re.split(r'\s*(?:\bid=|@|\+?\d[\d() -]{6,})', candidate, 1)[0].strip(' ,:')
+        else: continue
+        candidate = re.sub(r'@\w+|\+?\d[\d() -]{6,}|\bid\s*[:=]\s*\d+', '', candidate).strip(' ,:')
+        if candidate and not candidate.isdigit(): rows.append(_clip(candidate, 80))
+    return rows
+
+def _trigger_rows(value):
+    rows = []
+    for match in re.finditer(r'(?ms)^- id=([^,\s]+),\s*\[([^]]+)\]\s*([^\n]*)(.*?)(?=^- id=|\Z)', str(value or '')):
+        ident, engine, first, rest = match.groups()
+        kind_action = re.search(r'([\w-]+)\s*→\s*([^:]+):\s*([^\n]+)', first)
+        words = re.search(r'(?m)^\s*(?:слова|words|Wörter|сөздер|слова)\s*:\s*([^\n\[]+)', rest)
+        chat = re.search(r'чат\s+«([^»]+)»', first)
+        kind = kind_action.group(1) if kind_action else engine
+        action = kind_action.group(2).strip() if kind_action else ''
+        label = kind_action.group(3).strip() if kind_action else ''
+        word = _clip(words.group(1).strip(), 80) if words else ''
+        rows.append(_clip(f'{ident} · {kind} «{word}» → {action} · {label}' + (f' · {chat.group(1)}' if chat else ''), 240))
+    return rows
+
+_UPLOAD_PATH = re.compile(r'/[^\s\]\[,;]*uploads/[^\s\]\[,;]*')
+_UPLOADED_SEGMENT = re.compile(r'(?:Загружено|Uploaded|Hochgeladen|Завантажено|Жүктелді)\s*:\s*\S+', re.I)
+_FFMPEG_HINT = re.compile(r'[^.\[\]]*ffmpeg[^.\]]*\.?')
+_VIDEO_TRANSCRIPT = re.compile(r'(?:Расшифровка звука|Audio transcript|Audiotranskript|Розшифровка звуку|Дыбыс транскрипциясы|Расшифровка|Transcription|Transcript)\s*:\s*(.*?)\s*\]?\s*$', re.S | re.I)
+_VOICE_TRANSCRIPT = re.compile(r'^\[([^\]]*(?:расшифр|transcr|Transkr|розшифр|транскрип)[^\]]*)\]\s*:\s*(.*)$', re.S | re.I)
+
+
+def _attachment_parts(value):
+    """Split a view_attachment result into a short description and the audio transcript."""
+    text = str(value or '').strip()
+    transcript = ''
+    voice = _VOICE_TRANSCRIPT.match(text)
+    if voice:
+        head, transcript = voice.group(1), voice.group(2)
+    else:
+        found = _VIDEO_TRANSCRIPT.search(text)
+        if found:
+            transcript = found.group(1)
+            text = text[:found.start()]
+        text = _UPLOADED_SEGMENT.sub('', text)
+        text = _FFMPEG_HINT.sub('', text)
+        # What is left of a server path is only the file name, without the upload hash.
+        text = _UPLOAD_PATH.sub(lambda m: re.sub(r'^[0-9a-fA-F]{32}_', '', m.group(0).rsplit('/', 1)[-1]), text)
+        head = text
+    head = re.sub(r'\s+', ' ', head).strip(' []:.')
+    return head, transcript.strip()
+
+
+def _unwrap_result(value):
+    """Claude hands MCP results over as a JSON object {"result": "..."}; show the inner text."""
+    text = str(value or '')
+    stripped = text.strip()
+    if stripped.startswith('{') and '"result"' in stripped[:30]:
+        try:
+            data = json.loads(stripped)
+        except ValueError:
+            return text
+        if isinstance(data, dict) and isinstance(data.get('result'), str):
+            return data['result']
+    return text
+
+
+def apply_result(view, name, result_text='', is_error=False, language='en', *, results=None, tool_input=None):
     lang=language if language in _L10N else 'en'; w=_L10N[lang]; tail=_tail(str(name))
     view.running=''; view.sources=[]; view.paths=[]
+    value=_unwrap_result(result_text)
+    hidden=any(p in str(name).lower() for p in _HIDDEN_PARTS)
+    if hidden:
+        view.quote=[]; view.result=f'✅ {w["done"]} · {len(value)} {plural(len(value),"characters",lang)}'
+        if is_error: view.result='❌ '+w['error']
+        return view
+    if value.lstrip().startswith('[INTERNAL_TOOL_RESULT]') or value.lstrip().startswith('INTERNAL_TOOL_RESULT]'):
+        view.quote=[]; view.result='⛔ '+w['denied']
+        return view
     if is_error:
         view.result='❌ '+w['error']+(': '+_safe(result_text,120) if result_text else '')
     elif tail=='WebSearch':
@@ -519,11 +634,43 @@ def apply_result(view, name, result_text='', is_error=False, language='en', *, r
         parsed=parse_grep_paths(result_text)
         if parsed is None: view.result='✅ '+w['done']
         else:
-            paths, matches=parsed; unique=list(dict.fromkeys(paths)); view.paths=unique[:8]
+            paths, matches=parsed; unique=list(dict.fromkeys(paths)); view.paths=[_clip(x,140) for x in value.splitlines()[:8]]
             if tail=='Grep' and not unique: view.result=f'✅ {w["found"]} {matches} {plural(matches,"matches",lang)}'
             elif tail=='Grep': view.result=f'✅ {w["found"]} {matches} {plural(matches,"matches",lang)} {w["in_word"]} {len(unique)} {plural(len(unique),"files_in",lang)}'
-            else: view.result=f'✅ {w["found"]} {len(unique)} {plural(len(unique),"files",lang)}'
-    else: view.result=render_result_line(name, None, result_text, False, lang)
+            else:
+                files=[line for line in value.splitlines() if line.strip()]
+                view.result=f'✅ {w["found"]} {len(files)} {plural(len(files),"files",lang)}'
+    elif tail in ('read_history','search_chat'):
+        rows=_history_rows(value); view.result=f'✅ {w["read" if tail=="read_history" else "found"]} {len(rows)}'
+        view.quote=[_chat((tool_input or {}).get('chat') if isinstance(tool_input,dict) else None, {}, lang)]; view.expandable=True
+        for time, name, body in rows[:10]:
+            safe_name=_visible_name(name, {}, lang) if name else w['user']
+            view.quote.append(f'{time} · {safe_name}: {w["hidden_text"] if _other_chat(tool_input) else _clip(body,120)}')
+        if len(rows)>10: view.quote.append(w['more_text'].format(n=len(rows)-10))
+    elif tail=='Read':
+        lines=value.splitlines(); view.result=f'✅ {len(lines)} {plural(len(lines),"lines",lang)}'
+        view.quote=[_clip(line,120) for line in lines[:8]]; view.expandable=True
+    elif tail in ('resolve_person','list_chat_members'):
+        people=_people(value); view.result=f'✅ {w["found"]} {len(people)}'
+        view.quote=people[:10]; view.expandable=True
+    elif tail=='list_triggers':
+        rows=_trigger_rows(value); view.result=f'✅ {w["found"]} {len(rows)}'
+        view.quote=rows[:10]; view.expandable=True
+        if len(rows)>10: view.quote.append(w['more_text'].format(n=len(rows)-10))
+    elif tail=='view_attachment':
+        head, transcript = _attachment_parts(value)
+        if transcript:
+            view.quote=[w['hidden_text'] if _other_chat(tool_input) else '🎙 '+_clip(transcript,200)]
+            view.expandable=True
+        view.result='✅ '+w['done']+(': '+_clip(head,160) if head else '')
+    elif tail in ('register_trigger','edit_trigger','remove_trigger'):
+        view.result=render_result_line(name,tool_input,value,False,lang)
+        if tail=='register_trigger':
+            ids=re.findall(r'\bid=([\w-]+)',value)
+            if ids: view.result+=' · '+', '.join(ids[:5])
+        else: view.result+=': '+_clip(value,200) if value else ''
+    else:
+        view.result='✅ '+w['done']+(': '+_clip(value,200) if value and len(value)<=200 else f' · {len(value)} {plural(len(value),"characters",lang)}' if value else '')
     return view
 
 def to_html(view, result_line=''):
@@ -553,7 +700,19 @@ def to_html(view, result_line=''):
         pieces.append('<blockquote expandable>'+'\n'.join(rows)+'</blockquote>')
     if view.paths:
         pieces.append('<blockquote expandable>'+'\n'.join(html.escape(_safe(p,300)) for p in view.paths[:8])+'</blockquote>')
-    return '\n'.join(pieces)
+    output='\n'.join(pieces)
+    if len(output)>3500 and view.result:
+        # Trim whole rows and render again so Telegram always gets closed tags.
+        if view.quote:
+            view.quote.pop()
+            return to_html(view, result_line)
+        if view.paths:
+            view.paths.pop()
+            return to_html(view, result_line)
+        if view.sources:
+            view.sources.pop()
+            return to_html(view, result_line)
+    return output
 
 # Translations for the structured view. Kept as one table so completeness can
 # be checked without depending on the product module's locale files.
