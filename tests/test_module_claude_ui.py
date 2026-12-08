@@ -30,7 +30,16 @@ def test_safe_edit_plain_fallback_explicitly_disables_html():
 
     message = HtmlByDefault()
     run(make_module()._safe_edit(message, "literal <tag>", parse_mode="html"))
-    assert message.edits[-1] == ("literal <tag>", {"parse_mode": None})
+    assert message.edits[-1] == ("literal <tag>", {"parse_mode": None, "link_preview": True})
+
+
+def test_safe_edit_link_preview_for_progress_and_answer():
+    bot = make_module()
+    message = Message()
+    run(bot._safe_edit(message, '<b>progress</b>', parse_mode='html', link_preview=False))
+    run(bot._safe_edit(message, 'answer', parse_mode=None))
+    assert message.edits[0][1] == {'parse_mode':'html', 'link_preview':False}
+    assert message.edits[1][1] == {'parse_mode':None, 'link_preview':True}
 
 
 def test_telegram_text_limit_resolves_without_test_side_overrides():
@@ -48,7 +57,7 @@ def test_telegram_text_limit_resolves_without_test_side_overrides():
 def test_final_answer_is_split_and_failed_edit_is_visible():
     bot = make_module()
     message = Message()
-    message.respond = AsyncMock(side_effect=lambda text: Message(text, 100 + len(message.edits)))
+    message.respond = AsyncMock(side_effect=lambda text, **kwargs: Message(text, 100 + len(message.edits)))
     bot.TELEGRAM_TEXT_LIMIT = 20
     run(bot._dispatch_answer(None, 1, "q", "chat", 0, message, "x" * 55, ["thought" * 4]))
     delivered = "".join(edit[0] for edit in message.edits) + "".join(

@@ -434,7 +434,7 @@ def register_trigger(specs: list[dict] | dict, chat: str = "") -> str:
     {"kind": "keyword"|"link"|"button"|"semantic"|"any", "value": ...,
     "action": "notify"|"reply"|"delete"|"confirm"|"agent"|"post", "engine": "claude"|"codex", "verify": "...",
     "instruction": "...", "reply_text": "...", "label": "...", "report_to": "origin"|"notify",
-    "allowed_tools": [...], "include_chat_context": true|false, "session": "origin"|"here",
+    "allowed_tools": [...], "include_chat_context": true|false, "progress": true|false, "session": "origin"|"here",
     "trusted_senders": [...], "only_senders": [...], "skip_admins": true|false,
     "confirm_users": [...], "target": "...", "template": "...", "as_bot": true|false}.
     trusted_senders/skip_admins -- исключения по отправителю (id, @username
@@ -523,6 +523,8 @@ def register_trigger(specs: list[dict] | dict, chat: str = "") -> str:
     включай include_chat_context, когда решение/ответ реально требует
     контекста шире одного этого сообщения (например многошаговый диалог
     из паттерна "ведёшь переписку от имени пользователя" ниже).
+    progress (опционально, bool, по умолчанию true) -- показывать ли живую
+    плашку при агентном ответе action=reply без reply_text.
     session (опционально, "origin"|"here", для action=agent и для
     action=reply без reply_text) -- какую Claude/Codex-сессию (--resume)
     использует срабатывание. БЕЗ этого поля действует неявное правило:
@@ -585,7 +587,7 @@ def edit_trigger(trigger_id: str, updates: dict, chat: str = "") -> str:
     verify, поменять action/target/template и т.п.), а не пересоздание.
     trigger_id -- id из list_triggers. updates -- ЧАСТИЧНЫЙ объект, те же
     поля что у specs в register_trigger (kind/value/action/verify/
-    instruction/reply_text/label/report_to/allowed_tools/include_chat_context/
+    instruction/reply_text/label/report_to/allowed_tools/include_chat_context/progress/
     session/target/template/as_bot/trusted_senders/
     only_senders/skip_admins/confirm_users) -- указывай ТОЛЬКО то, что реально меняешь,
     остальное остаётся как было. Явный null у поля ЧИСТИТ его (например
@@ -655,6 +657,17 @@ def read_history(count: int = 50, direction: str = "", reply_id: int = 0,
         "until_id": until_id or None,
         "topic_id": _current_topic_id(), "exclude_id": _current_exclude_msg_id(), "chat": chat,
     })
+
+
+@mcp.tool()
+def view_attachment(message_id: int, chat: str = "") -> str:
+    """Посмотреть вложение без реплая: если просят «посмотри видос»,
+    «что в том файле», посмотреть аудио или фото из чата, сначала найди
+    сообщение через read_history/search_chat (поле id=N), затем вызови
+    view_attachment с этим id. Для видео вернёт путь к файлу, расшифровку
+    звука и подсказку, как извлечь кадры через ffmpeg. chat: пусто/'this' =
+    текущий чат, иначе id/@username/точное название чата."""
+    return _call_tool("view_attachment", {"message_id": message_id, "chat": chat}, timeout_s=660)
 
 
 @mcp.tool()

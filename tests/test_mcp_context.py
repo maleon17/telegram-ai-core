@@ -38,6 +38,14 @@ def load_mcp(monkeypatch, tmp_path):
     return module
 
 
+def test_view_attachment_calls_relay_with_long_timeout(monkeypatch, tmp_path):
+    module = load_mcp(monkeypatch, tmp_path)
+    calls = []
+    monkeypatch.setattr(module, "_call_tool", lambda *args, **kwargs: calls.append((args, kwargs)) or "viewed")
+    assert module.view_attachment(42, "Project") == "viewed"
+    assert calls == [(("view_attachment", {"message_id": 42, "chat": "Project"}), {"timeout_s": 660})]
+
+
 def test_mcp_reads_topic_and_excluded_message_from_dynamic_turn_context(monkeypatch, tmp_path):
     module = load_mcp(monkeypatch, tmp_path)
     path = tmp_path / (module.hashlib.sha256(b"instance\0" + b"42").hexdigest() + ".json")

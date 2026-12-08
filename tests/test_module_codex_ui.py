@@ -40,7 +40,7 @@ def test_safe_edit_plain_fallback_explicitly_disables_html():
                 raise ValueError("bad html")
     message = HtmlDefault()
     run(make_module()._safe_edit(message, "<literal>", parse_mode="html"))
-    assert message.edits[-1] == ("<literal>", {"parse_mode": None})
+    assert message.edits[-1] == ("<literal>", {"parse_mode": None, "link_preview": True})
 
 
 def test_enqueue_parses_application_error(monkeypatch):

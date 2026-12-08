@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 import urllib.error
@@ -11,6 +12,100 @@ import pytest
 
 from test_module_claude_triggers import claude_ask, make_module as make_claude
 from test_module_codex_triggers import codex_ask, make_module as make_codex
+
+
+def test_workdir_selects_data_when_tmp_is_full(monkeypatch, tmp_path, caplog):
+    temp_base = tmp_path / "tmp"
+    data_dir = tmp_path / "data"
+    temp_base.mkdir()
+    data_dir.mkdir()
+    monkeypatch.setattr(claude_ask.tempfile, "gettempdir", lambda: str(temp_base))
+    monkeypatch.setattr(claude_ask, "_JARVIS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("DOCKER", "true")
+    seen = []
+
+    def usage(path):
+        seen.append(path)
+        return SimpleNamespace(free=0 if path == str(temp_base) else 2 * 1024**3)
+
+    monkeypatch.setattr(claude_ask.shutil, "disk_usage", usage)
+    with caplog.at_level("INFO"):
+        workdir = Path(claude_ask._make_workdir("jarvis_video_", need_bytes=100 * 1024**2))
+    assert workdir.parent == data_dir / "jarvis_tmp"
+    assert seen == [str(temp_base), str(data_dir / "jarvis_tmp")]
+    assert str(data_dir / "jarvis_tmp") in caplog.text
+
+
+def test_workdir_keeps_tmp_when_it_has_room(monkeypatch, tmp_path):
+    temp_base = tmp_path / "tmp"
+    data_dir = tmp_path / "data"
+    temp_base.mkdir()
+    data_dir.mkdir()
+    monkeypatch.setattr(claude_ask.tempfile, "gettempdir", lambda: str(temp_base))
+    monkeypatch.setattr(claude_ask, "_JARVIS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("DOCKER", "true")
+    monkeypatch.setattr(claude_ask.shutil, "disk_usage", lambda path: SimpleNamespace(free=2 * 1024**3))
+    workdir = Path(claude_ask._make_workdir("jarvis_document_"))
+    assert workdir.parent == temp_base
+
+
+@pytest.mark.parametrize("tmp_error", [False, True])
+def test_workdir_falls_back_or_skips_usage_error(monkeypatch, tmp_path, tmp_error):
+    temp_base = tmp_path / "tmp"
+    temp_base.mkdir()
+    monkeypatch.setattr(claude_ask.tempfile, "gettempdir", lambda: str(temp_base))
+    monkeypatch.delenv("DOCKER", raising=False)
+
+    def usage(path):
+        if tmp_error and path == str(temp_base):
+            raise OSError("stat failed")
+        return SimpleNamespace(free=0)
+
+    monkeypatch.setattr(claude_ask.shutil, "disk_usage", usage)
+    workdir = Path(claude_ask._make_workdir("jarvis_video_", need_bytes=100))
+    assert workdir.parent == temp_base
+
+
+def test_workdir_skips_usage_error_and_uses_data(monkeypatch, tmp_path):
+    temp_base = tmp_path / "tmp"
+    data_dir = tmp_path / "data"
+    temp_base.mkdir()
+    data_dir.mkdir()
+    monkeypatch.setattr(claude_ask.tempfile, "gettempdir", lambda: str(temp_base))
+    monkeypatch.setattr(claude_ask, "_JARVIS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("DOCKER", "true")
+
+    def usage(path):
+        if path == str(temp_base):
+            raise OSError("stat failed")
+        return SimpleNamespace(free=2 * 1024**3)
+
+    monkeypatch.setattr(claude_ask.shutil, "disk_usage", usage)
+    assert Path(claude_ask._make_workdir("jarvis_video_")).parent == data_dir / "jarvis_tmp"
+
+
+def test_workdir_data_cleanup_only_old_jarvis_directories(monkeypatch, tmp_path):
+    temp_base = tmp_path / "tmp"
+    data_dir = tmp_path / "data"
+    base = data_dir / "jarvis_tmp"
+    temp_base.mkdir()
+    base.mkdir(parents=True)
+    old = base / "jarvis_old"
+    fresh = base / "jarvis_fresh"
+    foreign = base / "other_old"
+    for path in (old, fresh, foreign):
+        path.mkdir()
+    stale_time = time.time() - 25 * 60 * 60
+    os.utime(old, (stale_time, stale_time))
+    os.utime(foreign, (stale_time, stale_time))
+    monkeypatch.setattr(claude_ask.tempfile, "gettempdir", lambda: str(temp_base))
+    monkeypatch.setattr(claude_ask, "_JARVIS_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("DOCKER", "true")
+    monkeypatch.setattr(claude_ask.shutil, "disk_usage", lambda path: SimpleNamespace(
+        free=0 if path == str(temp_base) else 2 * 1024**3))
+    claude_ask._make_workdir("jarvis_video_")
+    assert not old.exists()
+    assert fresh.is_dir() and foreign.is_dir()
 
 
 def run(awaitable):
@@ -86,6 +181,62 @@ def test_video_download_uses_path_and_uploads_stream(monkeypatch, module, factor
     assert any("libopus" in call for call in calls)
     assert any("-segment_time" in call for call in calls)
     bot._transcribe_voice.assert_awaited_once_with(b"part 0", filename="part_000.ogg")
+
+
+@pytest.mark.parametrize("module,factory", [
+    (claude_ask, make_claude), (codex_ask, make_codex),
+])
+def test_video_retries_with_download_media_and_continues(monkeypatch, caplog, module, factory):
+    monkeypatch.setattr(module, "LANG", "en")
+    bot = factory()
+    bot._client = SimpleNamespace(download_file=AsyncMock(return_value="ignored path"),
+                                  download_media=downloader(b"retried video"))
+    bot._upload_file_to_relay = AsyncMock(return_value="/remote/clip.mp4")
+    bot._transcribe_video_file = AsyncMock(return_value="spoken words")
+    msg = message()
+    msg.id = 314
+
+    with caplog.at_level("INFO"):
+        result = run(bot._describe_attachment(msg))
+
+    assert "/remote/clip.mp4" in result and "spoken words" in result
+    bot._client.download_media.assert_awaited_once()
+    assert bot._client.download_media.await_args.args == (msg,)
+    assert "video download_media succeeded for msg 314" in caplog.text
+
+
+@pytest.mark.parametrize("module,factory", [
+    (claude_ask, make_claude), (codex_ask, make_codex),
+])
+@pytest.mark.parametrize("retry_error", [None, OSError("broken\nconnection")])
+def test_video_empty_downloads_report_reason_and_metadata(monkeypatch, caplog, module, factory, retry_error):
+    monkeypatch.setattr(module, "LANG", "en")
+    bot = factory()
+    bot._client = SimpleNamespace(
+        download_file=AsyncMock(return_value=None),
+        download_media=AsyncMock(side_effect=retry_error),
+    )
+    bot._upload_file_to_relay = AsyncMock()
+    msg = message(size=4321)
+    msg.id = 314
+    msg.video.dc_id = 4
+    msg.video.id = 987
+
+    with caplog.at_level("WARNING"):
+        result = run(bot._describe_attachment(msg))
+
+    assert "could not download" in result and "\n" not in result
+    assert ("OSError: broken connection" if retry_error else "file missing") in result
+    assert "msg 314" in caplog.text
+    for detail in ("result=None", "exists=False", "actual_size=0", "declared_size=4321",
+                   "mime_type=video/mp4", "dc_id=4", "document_id=987"):
+        assert detail in caplog.text
+    if retry_error:
+        assert "video download_media failed" in caplog.text and "OSError: broken" in caplog.text
+    else:
+        assert "video download_media produced no data" in caplog.text
+    bot._client.download_media.assert_awaited_once()
+    bot._upload_file_to_relay.assert_not_awaited()
 
 
 @pytest.mark.parametrize("module,factory", [
@@ -279,7 +430,7 @@ def test_video_temp_directory_removed_after_failure(monkeypatch, failure):
     bot = make_claude()
     bot._client = SimpleNamespace(download_file=downloader(
         data=b"" if failure == "none" else b"video", error=OSError("failed") if failure == "download" else None,
-    ))
+    ), download_media=AsyncMock())
     bot._upload_file_to_relay = AsyncMock(side_effect=OSError("failed") if failure == "upload" else None)
     created = []
     original = claude_ask.tempfile.mkdtemp

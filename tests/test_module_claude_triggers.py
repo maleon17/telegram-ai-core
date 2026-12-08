@@ -259,6 +259,7 @@ def trigger(trigger_id="trigger-1", **extra):
         "action": "agent",
         "instruction": "process the incoming message",
         "include_chat_context": True,
+        "progress": False,
     }
     value.update(extra)
     return value
@@ -394,7 +395,7 @@ def test_reply_trigger_with_an_instruction_posts_the_answer_as_a_reply(monkeypat
     question = bot._enqueue_async.call_args.args[0]
     assert "answer politely" in question
     assert bot._poll_result_silent.call_args.kwargs["timeout_s"] == claude_ask.POLL_TIMEOUT_S
-    message.reply.assert_awaited_once_with("the answer")
+    message.reply.assert_awaited_once_with("the answer", link_preview=False)
 
 
 def test_trigger_send_file_stays_inside_the_current_chat():
